@@ -1,3 +1,4 @@
+import { TEMPLATE_FOLDERS } from "../services/TemplateFolders";
 import { createPortal } from "react-dom";
 import SidebarButton from "./SidebarButton";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -98,6 +99,8 @@ export default function TemplateDocumentPanel({
     const SetupButton = simpleDesign ? SidebarButton : "button";
     const [advanced, setAdvanced] = useState(!simpleDesign);
     const [templates, setTemplates] = useState([]);
+    const [templateFolder, setTemplateFolder] = useState("main");
+    const fileKey = file => file?.nativePath || file?.name || "";
     const [selectedName, setSelectedName] = useState("");
     const [registeredTemplates, setRegisteredTemplates] = useState([]);
     const [selectedRegisteredId, setSelectedRegisteredId] = useState("");
@@ -186,7 +189,7 @@ export default function TemplateDocumentPanel({
     );
     const activePhotoshopDocument = getActivePhotoshopDocument?.() || null;
     const activePsdTarget = activePhotoshopDocument ||
-        (selectedName ? templates.find(item => item.name === selectedName) : null) ||
+        (selectedName ? templates.find(item => fileKey(item) === selectedName) : null) ||
         null;
     const recoveryCompatibility = recoverySnapshot
         ? getTemplateRegistryRecoveryCompatibility?.() || ""
@@ -291,7 +294,7 @@ export default function TemplateDocumentPanel({
                 );
                 setTemplates(files);
                 setTemplatesWorkspaceAvailable(true);
-                setSelectedName(files[0]?.name || "");
+                setSelectedName(fileKey(files[0]));
                 refreshRegisteredTemplates();
                 refreshRegistryPreflightState();
                 refreshRecoveryState();
@@ -382,15 +385,15 @@ export default function TemplateDocumentPanel({
 
     async function addCurrentPsd() {
         const file = getActivePhotoshopDocument?.() ||
-            (selectedName ? templates.find(item => item.name === selectedName) : null) ||
+            (selectedName ? templates.find(item => fileKey(item) === selectedName) : null) ||
             null;
         if (!file) return;
         try {
-            await addCurrentPsdToProject?.(file);
+            await addCurrentPsdToProject?.(file, templateFolder);
             const updatedTemplates = await loadTemplates?.() || [];
             setTemplates(updatedTemplates);
             if (updatedTemplates.length && !selectedName) {
-                setSelectedName(file.name || updatedTemplates[0]?.name || "");
+                setSelectedName(fileKey(updatedTemplates[0]));
             }
             refreshRegisteredTemplates();
             refreshRegistryPreflightState();
@@ -693,7 +696,7 @@ export default function TemplateDocumentPanel({
     async function open() {
 
         const file = templates.find(
-            item => item.name === selectedName
+            item => fileKey(item) === selectedName
         );
 
         if (!file) {
@@ -1050,8 +1053,8 @@ export default function TemplateDocumentPanel({
                 <UxpDropdown
                     value={selectedName}
                     options={templates.map(file => ({
-                        value: file.name,
-                        label: file.name
+                        value: fileKey(file),
+                        label: file.nativePath?.split("/").slice(-2).join("/") || file.name
                     }))}
                     onValueChange={setSelectedName}
                     className="template-selector-dropdown"
@@ -1076,6 +1079,10 @@ export default function TemplateDocumentPanel({
                 </button>}
                     </div>
                     <div className="template-action-group">
+                <UxpDropdown value={templateFolder} onValueChange={setTemplateFolder}
+                    options={Object.entries(TEMPLATE_FOLDERS).map(([value, label]) => ({ value, label }))}
+                    ariaLabel="Folder for PSD copy" title="Folder for PSD copy"
+                    disabled={registryLocked || !hasProject} />
                 <SetupButton className="template-setup-action"
                     onClick={addCurrentPsd}
                     disabled={registryLocked || !hasProject || !activePsdTarget}
@@ -1089,7 +1096,7 @@ export default function TemplateDocumentPanel({
                                     : `Register "${activePsdTarget.name}" as project template`
                     }
                 >
-                    Add Current PSD
+                    Save PSD Copy
                 </SetupButton>
                 <span style={{ fontSize: 12, color: "#b8b8b8" }}>
                     Registered: {registeredTemplates.length}

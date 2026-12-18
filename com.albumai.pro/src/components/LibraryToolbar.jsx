@@ -138,7 +138,7 @@ export default function LibraryToolbar({
     return (
         <div ref={rootRef} className={`library-toolbar library-toolbar--${layout}`}
             role="toolbar" aria-label="Primary photo controls" onKeyDown={handleMenuKey}>
-            <div className="library-toolbar-search">
+            <div className="library-toolbar-search album-search">
                 <ToolbarIcon kind="Search" />
                 <input id="photo-browser-search" type="text" value={search}
                     placeholder="Search filename…" aria-label="Search photos by filename"
@@ -171,7 +171,6 @@ export default function LibraryToolbar({
                     );
                 })}
                 <button type="button" className="library-toolbar-direction"
-                    title={`Sort ${direction === "asc" ? "ascending" : "descending"}`}
                     aria-label={`Sort ${direction === "asc" ? "ascending" : "descending"}; toggle direction`}
                     onClick={onToggleDirection}>{direction === "asc" ? "↑" : "↓"}</button>
             </div>

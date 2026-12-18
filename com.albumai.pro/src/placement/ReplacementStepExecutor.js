@@ -53,6 +53,9 @@ export default class ReplacementStepExecutor {
                 if (!replaced) {
                     throw new Error("Smart Object replacement operation failed in Photoshop.");
                 }
+                // Slot geometry belongs to the unlinked mask. Replace Contents inherits
+                // the placeholder transform, including non-uniform frame resizing.
+                await this.smartObjectService.resetContentTransform?.(layer.id, {alreadyInModal: true});
                 await this.restorePlaceholderGeometry({
                     document,
                     slotLayerId: step.slotLayerId,
@@ -202,25 +205,16 @@ export default class ReplacementStepExecutor {
 
         let scaleFactor = 1;
 
-        if (normalizedFitMode === "fill") {
-            scaleFactor = Math.max(
-                originalBounds.width / replacementBounds.width,
-                originalBounds.height / replacementBounds.height
-            );
-        }
-
-        else if (normalizedFitMode === "fit") {
-            scaleFactor = Math.min(
-                originalBounds.width / replacementBounds.width,
-                originalBounds.height / replacementBounds.height
-            );
-        }
-
-        else if (normalizedFitMode !== "center") {
+        const adjustPosition = normalizedFitMode === "fill" || normalizedFitMode === "fit";
+        if (adjustPosition) {
+            const horizontal = originalBounds.width / replacementBounds.width;
+            const vertical = originalBounds.height / replacementBounds.height;
+            const fitScale = Math.min(horizontal, vertical);
+            const baseScale = normalizedFitMode === "fill" ? Math.max(horizontal, vertical) : fitScale;
+            scaleFactor = Math.max(fitScale, baseScale * (position?.zoom ?? 1));
+        } else if (normalizedFitMode !== "center") {
             throw new Error("Replacement failed.");
         }
-
-        if (normalizedFitMode === "fill" && position) scaleFactor *= position.zoom;
 
         if (!Number.isFinite(scaleFactor) || scaleFactor <= 0) {
             throw new Error("Replacement failed.");
@@ -245,17 +239,23 @@ export default class ReplacementStepExecutor {
         }
 
         // Fill preserves the chosen edge; the other axis remains centered.
-        // Fit/center keep their existing full-image positioning behavior.
+        // Fit and center start centered. A zoomed fit can pan along an overflowing axis.
         const focus = normalizedFitMode === "fill" ? cropFocus : "center";
-        const horizontalAnchor = focus === "left" ? "left" : focus === "right" ? "right" : "centerX";
-        const verticalAnchor = focus === "top" ? "top" : focus === "bottom" ? "bottom" : "centerY";
+        const horizontalAnchor = adjustPosition && transformedBounds.width < originalBounds.width ? "centerX"
+            : focus === "left" ? "left" : focus === "right" ? "right" : "centerX";
+        const verticalAnchor = adjustPosition && transformedBounds.height < originalBounds.height ? "centerY"
+            : focus === "top" ? "top" : focus === "bottom" ? "bottom" : "centerY";
         let offsetX = originalBounds[horizontalAnchor] - transformedBounds[horizontalAnchor];
         let offsetY = originalBounds[verticalAnchor] - transformedBounds[verticalAnchor];
-        if (normalizedFitMode === "fill" && position) {
-            offsetX = Math.max(originalBounds.right - transformedBounds.right, Math.min(originalBounds.left - transformedBounds.left,
-                offsetX + position.x * originalBounds.width));
-            offsetY = Math.max(originalBounds.bottom - transformedBounds.bottom, Math.min(originalBounds.top - transformedBounds.top,
-                offsetY + position.y * originalBounds.height));
+        if (adjustPosition && position) {
+            if (transformedBounds.width >= originalBounds.width) {
+                offsetX = Math.max(originalBounds.right - transformedBounds.right,
+                    Math.min(originalBounds.left - transformedBounds.left, offsetX + position.x * originalBounds.width));
+            }
+            if (transformedBounds.height >= originalBounds.height) {
+                offsetY = Math.max(originalBounds.bottom - transformedBounds.bottom,
+                    Math.min(originalBounds.top - transformedBounds.top, offsetY + position.y * originalBounds.height));
+            }
         }
 
         if (!Number.isFinite(offsetX) || !Number.isFinite(offsetY)) {
@@ -274,7 +274,7 @@ export default class ReplacementStepExecutor {
             });
         }
 
-        if (normalizedFitMode === "fill") {
+        if (normalizedFitMode === "fill" || (normalizedFitMode === "fit" && position?.zoom > 1)) {
             await this.smartObjectService.clipToBounds({
                 document,
                 layer: this.refreshSlotLayer(document, slotLayerId),

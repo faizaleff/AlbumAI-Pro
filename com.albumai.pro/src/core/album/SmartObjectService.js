@@ -277,6 +277,14 @@ export default class SmartObjectService {
             makeVisible: false}, batchPlayOptions);
     }
 
+    async resetContentTransform(layerId, batchPlayOptions = {}) {
+        // preserveSlotShape has already unlinked the frame masks. Reset only the
+        // photo before uniform fill/fit scaling, never stretch it to the frame.
+        await this.batchPlay.command({_obj: "select", _target: [{_ref: "layer", _id: layerId}], makeVisible: false}, batchPlayOptions);
+        await this.batchPlay.command({_obj: "select", _target: [{_ref: "channel", _enum: "channel", _value: "RGB"}], makeVisible: false}, batchPlayOptions);
+        await this.batchPlay.command({_obj: "placedLayerResetTransforms", _options: {dialogOptions: "dontDisplay"}}, batchPlayOptions);
+    }
+
     async contentBounds(layerId, batchPlayOptions = {}) {
         const result = await this.batchPlay.command({_obj: "get", _target: [
             {_property: "smartObjectMore"}, {_ref: "layer", _id: layerId}]}, batchPlayOptions);

@@ -6,6 +6,9 @@ import { AppController } from "../src/app/AppController";
 import BatchRecoverySnapshot from "../src/project/BatchRecoverySnapshot";
 import ProjectEngine from "../src/core/ProjectEngine";
 import ProjectService from "../src/services/ProjectService";
+import { applyWeddingPresetEvents } from "../src/services/EventWorkspace";
+import { projectAlbumSettings } from "../src/services/AlbumProjectSettings";
+import { weddingPresetRows } from "../src/services/WeddingPresets";
 import TemplateDocumentReader from "../src/services/TemplateDocumentReader";
 import TemplateAutoSaveService, { AutoSaveMode } from "../src/services/TemplateAutoSaveService";
 import TemplateExportService, { ExportFormat } from "../src/services/TemplateExportService";
@@ -80,6 +83,30 @@ function projectService() {
 }
 
 async function run() {
+    await test("new project reopens with its selected wedding events and PSD groups", async () => {
+        const service = projectService();
+        const parentFolder = folder();
+        const coverage = "wedding-reception";
+        const tradition = "tamil-muslim";
+        const selected = weddingPresetRows(coverage, tradition).filter(row => row.selected);
+        const chapters = applyWeddingPresetEvents({items: []}, selected);
+        const albumSettings = projectAlbumSettings({type:"layflat", width:"36", height:"12", ppi:"300", targetSpreads:"40",
+            templateSet: {name:"Layflat PSDs", token:"folder-token"}});
+        await service.createProject({name: "Wedding Trial", parentFolder, metadata: {
+            albumSettings,
+            photoEventChapters: chapters,
+            weddingPresetSettings: {coverage, tradition}
+        }});
+
+        const reopened = await service.openProject(await parentFolder.getEntry("Wedding Trial"));
+        assert.deepStrictEqual(reopened.metadata.weddingPresetSettings, {coverage, tradition});
+        assert.deepStrictEqual(reopened.metadata.albumSettings, albumSettings);
+        assert.deepStrictEqual(
+            reopened.metadata.photoEventChapters.items.map(({name, templateGroup}) => ({name, templateGroup})),
+            selected.map(({name, templateGroup}) => ({name, templateGroup}))
+        );
+    });
+
     await test("project schema rejects malformed objects and preserves newer schemas", async () => {
         const service = projectService();
         assert.throws(

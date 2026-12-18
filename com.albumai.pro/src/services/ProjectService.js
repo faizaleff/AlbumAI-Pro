@@ -1,3 +1,5 @@
+import { applyWeddingEventOrder } from "./EventWorkspace";
+import { ensureTemplateCategoryFolders } from "./TemplateFolders";
 import { storage } from "uxp";
 import AtomicJsonFileWriter from "./AtomicJsonFileWriter";
 import {
@@ -282,6 +284,8 @@ export default class ProjectService {
 
         }
 
+        if (createMissing && workspace.templates) await ensureTemplateCategoryFolders(workspace.templates);
+
         workspace.cache = await this.ensureCacheFolders(
             workspace.cache,
             createMissing
@@ -352,6 +356,7 @@ export default class ProjectService {
             schemaVersion: PROJECT_SCHEMA_VERSION,
             createdAt: timestamp,
             updatedAt: timestamp,
+            photoEventChapters: applyWeddingEventOrder({items: []}, true),
             ...metadata,
             schemaVersion: PROJECT_SCHEMA_VERSION,
             name,
@@ -644,6 +649,8 @@ export default class ProjectService {
             "batchRecovery",
             "photoSource",
             "photoDecisions",
+            "albumPhotoSelects",
+            "albumTemplateCategories",
             "photoStoryOrder",
             "photoEventChapters",
             "photoBurstReviews",

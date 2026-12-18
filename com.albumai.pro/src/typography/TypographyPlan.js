@@ -196,7 +196,7 @@ function inspectTextLayer(layer, layerIds) {
 
 function inspectAssignment(assignment, slots, targets) {
 
-    if (!isLayerId(assignment.layerId)) {
+    if (!assignment || !isLayerId(assignment.layerId)) {
         return invalid(TypographyReason.INVALID_LAYER_ID);
     }
 
@@ -204,6 +204,10 @@ function inspectAssignment(assignment, slots, targets) {
         return invalid(TypographyReason.DUPLICATE_TARGET);
     }
 
+    if (assignment.create === true) {
+        const inspected = inspectTypographyAssignmentIntent(assignment);
+        return inspected.valid ? {valid:true,step:inspected.assignment} : invalid(inspected.reasonCode);
+    }
     const slot = slots.get(assignment.layerId);
 
     if (!slot) {

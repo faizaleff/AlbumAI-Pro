@@ -1,8 +1,10 @@
+import {normalizeTextBox} from "./TextBoxGeometry";
+import {textStyleNumbers,textStyleFlags} from "./TextStyleFields";
 const MAX_TEXT_LENGTH = 2000;
 const MAX_FONT_FAMILY_LENGTH = 160;
 const MAX_FONT_SIZE = 1000;
-const ASSIGNMENT_FIELDS = new Set(["layerId", "role", "text", "preset", "placement"]);
-const PRESET_FIELDS = new Set(["fontFamily", "fontSize", "color", "alignment"]);
+const ASSIGNMENT_FIELDS = new Set(["layerId", "role", "text", "preset", "placement", "create", "hidden", "textBox"]);
+const PRESET_FIELDS = new Set(["fontFamily", "fontSize", "color", "alignment", "fauxBold", "fauxItalic", "underline", "tracking", "leading", ...Object.keys(textStyleNumbers), ...textStyleFlags]);
 const ROLES = new Set(["TITLE", "CAPTION", "QUOTE"]);
 const ANCHORS = new Set([
     "TOP_LEFT", "TOP_CENTER", "TOP_RIGHT",
@@ -15,11 +17,15 @@ export function inspectTypographyAssignmentIntent(assignment) {
         return invalid("UNSUPPORTED_ASSIGNMENT_FIELD");
     }
     if (!layerId(assignment.layerId)) return invalid("INVALID_LAYER_ID");
+    if (assignment.create != null && (assignment.create !== true || !/^albumai-text-[a-z0-9-]+$/.test(assignment.layerId))) return invalid("INVALID_ASSIGNMENT");
+    if (assignment.hidden != null && typeof assignment.hidden !== "boolean") return invalid("INVALID_ASSIGNMENT");
     if (!ROLES.has(assignment.role)) return invalid("UNSUPPORTED_ROLE");
     if (typeof assignment.text !== "string" || !assignment.text.trim() ||
         assignment.text.length > MAX_TEXT_LENGTH) return invalid("INVALID_TEXT");
     const preset = normalizePreset(assignment.preset);
     if (assignment.preset != null && !preset) return invalid("INVALID_PRESET");
+    const textBox = assignment.textBox == null ? null : normalizeTextBox(assignment.textBox);
+    if (assignment.textBox != null && !textBox) return invalid("INVALID_TEXT_BOX");
     const placement = normalizePlacement(assignment.placement);
     if (assignment.placement != null && !placement) return invalid("INVALID_PLACEMENT");
     return Object.freeze({
@@ -30,7 +36,10 @@ export function inspectTypographyAssignmentIntent(assignment) {
             role: assignment.role,
             text: assignment.text,
             preset,
-            placement
+            placement,
+            ...(textBox ? {textBox} : {}),
+            ...(assignment.create === true ? {create:true} : {}),
+            ...(assignment.hidden != null ? {hidden:assignment.hidden} : {})
         })
     });
 }
@@ -56,13 +65,21 @@ function normalizePreset(preset) {
     if (preset.fontSize != null && (!Number.isFinite(preset.fontSize) ||
         preset.fontSize <= 0 || preset.fontSize > MAX_FONT_SIZE)) return null;
     if (preset.alignment != null && !bounded(preset.alignment, 80)) return null;
+    const extra = {};
+    for (const key of textStyleFlags) {
+        if (preset[key] != null) { if (typeof preset[key] !== "boolean") return null; extra[key]=preset[key]; }
+    }
+    for (const [key,min,max] of Object.entries(textStyleNumbers).map(([key,range])=>[key,...range])) {
+        if (preset[key] != null) { if (!Number.isFinite(preset[key]) || preset[key]<min || preset[key]>max) return null; extra[key]=preset[key]; }
+    }
     const color = normalizeColor(preset.color);
     if (preset.color != null && !color) return null;
     return deepFreeze({
         fontFamily: preset.fontFamily ?? null,
         fontSize: preset.fontSize ?? null,
         color,
-        alignment: preset.alignment ?? null
+        alignment: preset.alignment ?? null,
+        ...extra
     });
 }
 
@@ -77,6 +94,10 @@ function normalizeColor(color) {
 
 function normalizePlacement(placement) {
     if (placement == null) return null;
+    if (plain(placement) && Object.keys(placement).length === 2 &&
+        Object.keys(placement).every(field => field === "x" || field === "y") &&
+        [placement.x, placement.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1))
+        return Object.freeze({x: placement.x, y: placement.y});
     return plain(placement) && Object.keys(placement).every(field => field === "anchor") &&
         ANCHORS.has(placement.anchor)
         ? Object.freeze({ anchor: placement.anchor })

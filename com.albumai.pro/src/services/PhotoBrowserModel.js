@@ -1,7 +1,10 @@
+import { getCameraKey } from "./PhotoGroupingEngine";
+
 export const PHOTO_BROWSER_PREFERENCES_SCHEMA = 1;
 export const PHOTO_DECISIONS_SCHEMA = 1;
 export const PHOTO_STORY_ORDER_SCHEMA = 1;
 export const PHOTO_EVENT_CHAPTERS_SCHEMA = 1;
+export const EVENT_TEMPLATE_GROUP_IDS = Object.freeze(["main", "family", "group", "portraits", "couplePortraits"]);
 
 const SORT_FIELDS = new Set([
     "name",
@@ -42,7 +45,7 @@ const RATING_FILTER_MODES = new Set([
 ]);
 const MAX_SEARCH_LENGTH = 160;
 const MAX_PHOTO_DECISIONS = 20000;
-const MAX_EVENT_CHAPTERS = 200;
+export const MAX_EVENT_CHAPTERS = 200;
 const MAX_EVENT_CHAPTER_NAME_LENGTH = 80;
 const MIN_THUMBNAIL_SIZE = 124;
 const MAX_THUMBNAIL_SIZE = 172;
@@ -137,7 +140,8 @@ export function movePhotosInStoryOrder(
     photos = [],
     sourcePhoto,
     targetPhoto,
-    selectedPhotos = []
+    selectedPhotos = [],
+    position = "before"
 ) {
     const ordered = applyPhotoStoryOrder(photos, value);
     const sourceKey = photoDecisionKey(sourcePhoto);
@@ -165,7 +169,7 @@ export function movePhotosInStoryOrder(
     const movingSet = new Set(moving);
     const remaining = keys.filter(key => !movingSet.has(key));
     const targetIndex = remaining.indexOf(targetKey);
-    remaining.splice(targetIndex, 0, ...moving);
+    remaining.splice(targetIndex + (position === "after" ? 1 : 0), 0, ...moving);
     return normalizePhotoStoryOrder({ items: remaining }, ordered);
 }
 
@@ -215,6 +219,11 @@ export function normalizePhotoEventChapters(value = {}, photos = null) {
 
         items.push(Object.freeze({
             chapterId,
+            ...(photoKeys.includes(candidate.startPhotoKey) ? {startPhotoKey: candidate.startPhotoKey} : {}),
+            ...(typeof candidate.category === "string" && candidate.category.trim()
+                ? {category: boundedString(candidate.category, MAX_EVENT_CHAPTER_NAME_LENGTH)} : {}),
+            ...(EVENT_TEMPLATE_GROUP_IDS.includes(candidate.templateGroup) ? {templateGroup: candidate.templateGroup} : {}),
+            ...(candidate.keepEmpty === true ? {keepEmpty: true} : {}),
             ...(Array.isArray(candidate.originKeys) ? { originKeys: Object.freeze(
                 [...new Set(candidate.originKeys)].filter(key => /^p1-[0-9a-f]{16}$/.test(key) && (!available || available.has(key)))
             ) } : {}),
@@ -229,6 +238,7 @@ export function normalizePhotoEventChapters(value = {}, photos = null) {
 
     return Object.freeze({
         schemaVersion: PHOTO_EVENT_CHAPTERS_SCHEMA,
+        ...(source.weddingPreset === true ? {weddingPreset: true} : {}),
         items: Object.freeze(items)
     });
 }
@@ -256,12 +266,13 @@ export function createPhotoEventChapter(value, selectedPhotos = [], photos = nul
         name: `Event ${items.length + 1}`,
         photoKeys: [...selectedKeys]
     });
-    return normalizePhotoEventChapters({ items }, photos);
+    return normalizePhotoEventChapters({ ...current, items }, photos);
 }
 
 export function renamePhotoEventChapter(value, chapterId, name, photos = null) {
     const current = normalizePhotoEventChapters(value, photos);
     return normalizePhotoEventChapters({
+        ...current,
         items: current.items.map((item, index) => item.chapterId === chapterId
             ? {
                 ...item,
@@ -285,7 +296,7 @@ export function movePhotoEventChapter(value, chapterId, direction, photos = null
     }
     const [moved] = items.splice(sourceIndex, 1);
     items.splice(targetIndex, 0, moved);
-    return normalizePhotoEventChapters({ items }, photos);
+    return normalizePhotoEventChapters({ ...current, items }, photos);
 }
 
 export function deleteEmptyPhotoEventChapter(value, chapterId, photos = null) {
@@ -293,6 +304,7 @@ export function deleteEmptyPhotoEventChapter(value, chapterId, photos = null) {
     const chapter = current.items.find(item => item.chapterId === chapterId);
     if (!chapter || chapter.photoKeys.length) return current;
     return normalizePhotoEventChapters({
+        ...current,
         items: current.items.filter(item => item.chapterId !== chapterId)
     }, photos);
 }
@@ -311,6 +323,7 @@ export function assignPhotosToEventChapter(
         .map(photoDecisionKey)
         .filter(Boolean));
     return normalizePhotoEventChapters({
+        ...current,
         items: current.items.map(item => ({
             ...item,
             photoKeys: [
@@ -332,6 +345,7 @@ export function removePhotosFromEventChapters(
         .filter(Boolean));
     if (!selectedKeys.size) return current;
     return normalizePhotoEventChapters({
+        ...current,
         items: current.items.map(item => ({
             ...item,
             photoKeys: item.photoKeys.filter(key => !selectedKeys.has(key))
@@ -603,15 +617,16 @@ function photoExtension(photo) {
 function dateValue(photo, field) {
     let value;
     if (field === "taken") {
-        value = photo?.dateTaken || photo?.exif?.dateTaken;
+        value = photo?.dateTaken || photo?.metadata?.dateTaken || photo?.metadata?.dateTimeOriginal || photo?.exif?.dateTaken;
     } else if (field === "created") {
         value = photo?.created || photo?.file?.created;
     } else {
         value = photo?.modified || photo?.file?.modified;
     }
-    const milliseconds = value instanceof Date
-        ? value.getTime()
-        : new Date(value || 0).getTime();
+    const normalized = typeof value === "string"
+        ? value.trim().replace(/^(\d{4}):(\d{2}):(\d{2}) /, "$1-$2-$3T")
+        : value;
+    const milliseconds = new Date(normalized || 0).getTime();
     return Number.isFinite(milliseconds) && milliseconds > 0
         ? milliseconds
         : null;
@@ -696,6 +711,26 @@ function comparePhotos(left, right, sort, decisionsByKey) {
     if (leftValue === rightValue) return nameComparison(left, right);
     const result = leftValue < rightValue ? -1 : 1;
     return sort.direction === "desc" ? -result : result;
+}
+
+// Reorder a selected event/lane in place without moving the other photo keys.
+export function sortAlbumStoryOrder(value, photos, scopes, sort) {
+    const items = [...normalizePhotoStoryOrder(value, photos).items];
+    const positions = new Map(items.map((key, index) => [key, index]));
+    for (const scope of scopes) {
+        const ordered = [...scope].sort((left, right) => {
+            if (sort.field !== "camera") return comparePhotos(left, right, sort, new Map());
+            const a = getCameraKey(left), b = getCameraKey(right);
+            if (a === b) return comparePhotos(left, right, {field:"taken", direction:"asc"}, new Map());
+            if (a === "unknown") return 1;
+            if (b === "unknown") return -1;
+            return a.localeCompare(b) * (sort.direction === "desc" ? -1 : 1);
+        });
+        const keys = ordered.map(photoDecisionKey).filter(key => positions.has(key));
+        const indices = keys.map(key => positions.get(key)).sort((a, b) => a - b);
+        keys.forEach((key, index) => { items[indices[index]] = key; });
+    }
+    return normalizePhotoStoryOrder({items}, photos);
 }
 
 function duplicatePhotoKeys(value) {

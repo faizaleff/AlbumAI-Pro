@@ -1,5 +1,6 @@
 import React, {useEffect, useLayoutEffect, useRef, useState} from "react";
 import {createPortal} from "react-dom";
+import UxpDropdown from "./UxpDropdown";
 import SidebarButton from "./SidebarButton";
 import PhotoImage from "./PhotoImage";
 import {photoDecisionKey} from "../services/PhotoBrowserModel";
@@ -16,10 +17,11 @@ function Samples({keys, byKey, timings = []}) {
         {keys.length > 12 && <div className="auto-events-pages"><SidebarButton disabled={!page} onClick={() => setPage(value => value - 1)}>Previous</SidebarButton><small>{offset + 1}–{Math.min(offset + 12, keys.length)} / {keys.length}</small><SidebarButton disabled={offset + 12 >= keys.length} onClick={() => setPage(value => value + 1)}>Next</SidebarButton></div>}</>;
 }
 
-export default function AutoEventsDialog({photos, onApply, onClose}) {
+export default function AutoEventsDialog({photos, destinationEvents = null, onApply, onClose}) {
     const [clock,setClock] = useState(Date.now());
     useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()),1000);return ()=>clearInterval(timer);},[]);
     const [progress, setProgress] = useState(null), [proposal, setProposal] = useState(null);
+    const [destinations, setDestinations] = useState({});
     const [approved, setApproved] = useState(new Set()), [error, setError] = useState("");
     const [mode,setMode] = useState("local"), [key,setKey] = useState(""), [onlineReady,setOnlineReady] = useState(false), [consent,setConsent] = useState(false);
     useEffect(() => {onlineProvider.ready().then(()=>{if(alive.current)setOnlineReady(true);}).catch(()=>{});},[]);
@@ -36,10 +38,13 @@ export default function AutoEventsDialog({photos, onApply, onClose}) {
             focusWithoutMovingLibrary(document.querySelector(".photo-browser-viewport")); };
     }, []);
     useEffect(() => { generation.current++; setProposal(null); setBusy(false); setProgress(null); setConsent(false); }, [photos]);
+    const approvedIds = destinationEvents
+        ? (proposal?.groups || []).filter(group => destinations[group.id]).map(group => group.id)
+        : [...approved];
     const analyze = async () => {
         const run = ++generation.current;
         const current = () => alive.current && generation.current === run;
-        setBusy(true); setError(""); setProposal(null); setProgress({completed:0, total:photos.length,startedAt:Date.now(),timings:[]});
+        setDestinations({}); setBusy(true); setError(""); setProposal(null); setProgress({completed:0, total:photos.length,startedAt:Date.now(),timings:[]});
         try {
             let active;
             if (mode === "online") active = await onlineProvider.session(photos,consent,current);
@@ -53,9 +58,9 @@ export default function AutoEventsDialog({photos, onApply, onClose}) {
     };
     const close = () => { if (!saving) {generation.current++; onClose();} };
     const save = async () => {
-        if (saving || !approved.size) return;
+        if (saving || !approvedIds.length) return;
         setSaving(true); setError("");
-        try { await onApply(proposal, [...approved]); onClose(); }
+        try { await onApply(proposal, approvedIds, destinations); onClose(); }
         catch (failure) { if (alive.current) {setError(failure.message); setSaving(false);} }
     };
     return createPortal(<div className="auto-events-overlay" onMouseDown={event => event.stopPropagation()}>
@@ -64,7 +69,7 @@ export default function AutoEventsDialog({photos, onApply, onClose}) {
                 event.stopPropagation();
                 if (event.key === "Escape") {event.preventDefault(); close();}
                 if (event.key === "Tab") {
-                    const controls = Array.from(dialog.current.querySelectorAll('input, [role="button"]')).filter(node => node.getAttribute("aria-disabled") !== "true");
+                    const controls = Array.from(dialog.current.querySelectorAll('input, sp-picker, [role="button"]')).filter(node => node.getAttribute("aria-disabled") !== "true");
                     const index = controls.indexOf(document.activeElement);
                     event.preventDefault();
                     focusWithoutMovingLibrary(controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]);
@@ -99,14 +104,19 @@ export default function AutoEventsDialog({photos, onApply, onClose}) {
             {proposal && <>
                 <p>{proposal.groups.length} suggested events · {proposal.groups.filter(group => group.requiresReview).length} event boundaries need review · {proposal.reviewPhotoKeys.length} photos left unassigned{proposal.failedPhotoKeys?.length ? ` (${proposal.failedPhotoKeys.length} could not be analyzed)` : ""}. Check event names and transitions before applying. Categories describe photos within each event.</p>
                 <div className="auto-events-start">
-                    <SidebarButton disabled={saving} onClick={() => setApproved(new Set(proposal.groups.map(group => group.id)))}>Select all</SidebarButton>
-                    <SidebarButton disabled={saving} onClick={() => setApproved(new Set())}>Clear selection</SidebarButton>
-                    <small>{approved.size} / {proposal.groups.length} selected · Total {((proposal.durationMs || 0)/1000).toFixed(1)}s</small>
+                    {!destinationEvents && <SidebarButton disabled={saving} onClick={() => setApproved(new Set(proposal.groups.map(group => group.id)))}>Select all</SidebarButton>}
+                    <SidebarButton disabled={saving} onClick={() => {setApproved(new Set()); setDestinations({});}}>Clear selection</SidebarButton>
+                    <small>{approvedIds.length} / {proposal.groups.length} selected · Total {((proposal.durationMs || 0)/1000).toFixed(1)}s</small>
                 </div>
                 <div className="auto-events-results">
                     {proposal.groups.map(group => <div className="auto-events-group" key={group.id}>
-                        <SidebarButton disabled={saving} aria-pressed={approved.has(group.id)} onClick={() => setApproved(previous => {const next = new Set(previous); next.has(group.id) ? next.delete(group.id) : next.add(group.id); return next;})}>{approved.has(group.id) ? "✓" : "○"}</SidebarButton>
-                        <div className="auto-events-group-main"><input aria-label="Suggested event name" value={group.label} maxLength={80} disabled={saving} onChange={event => {const label = event.target.value; setProposal(previous => ({...previous, groups:previous.groups.map(item => item.id === group.id ? {...item,label} : item)}));}} />
+                        {!destinationEvents && <SidebarButton disabled={saving} aria-pressed={approved.has(group.id)} onClick={() => setApproved(previous => {const next = new Set(previous); next.has(group.id) ? next.delete(group.id) : next.add(group.id); return next;})}>{approved.has(group.id) ? "✓" : "○"}</SidebarButton>}
+                        <div className="auto-events-group-main">{destinationEvents ? <>
+                            <strong>{group.label}</strong>
+                            <UxpDropdown ariaLabel="Destination event" value={destinations[group.id] || ""} disabled={saving}
+                                options={[{value:"",label:"Leave in current event"}, ...destinationEvents.map(item => ({value:item.chapterId,label:item.name}))]}
+                                onValueChange={id => setDestinations(previous => ({...previous,[group.id]:id}))} />
+                        </> : <input aria-label="Suggested event name" value={group.label} maxLength={80} disabled={saving} onChange={event => {const label = event.target.value; setProposal(previous => ({...previous, groups:previous.groups.map(item => item.id === group.id ? {...item,label} : item)}));}} />}
                         {group.description && <p className="photo-event-description">{group.description}</p>}
                         <small>{group.photoKeys.length} photos · {Object.entries(group.categories || {}).map(([name,count]) => `${name} ${count}`).join(" · ")}</small>
                         <small>{new Date(group.startTime).toLocaleString()} – {new Date(group.endTime).toLocaleTimeString()}{group.requiresReview ? ` · Review: ${group.reviewReason}` : ""}</small>
@@ -114,7 +124,7 @@ export default function AutoEventsDialog({photos, onApply, onClose}) {
                     </div>)}
                     {proposal.reviewPhotoKeys.length > 0 && <div className="auto-events-group-main"><strong>Needs review — check image analysis and capture times; kept in current events</strong><Samples keys={proposal.reviewPhotoKeys} byKey={byKey} timings={proposal.timings}/></div>}
                 </div>
-                <footer><span>Approved photos move into new events. Undo is available.</span><SidebarButton className="is-primary" disabled={saving || !approved.size} onClick={save}>{saving ? "Saving…" : `Apply ${approved.size} ${approved.size === 1 ? "event" : "events"}`}</SidebarButton></footer>
+                <footer><span>{destinationEvents ? "Photos move to the events you choose. Undo is available." : "Approved photos move into new events. Undo is available."}</span><SidebarButton className="is-primary" disabled={saving || !approvedIds.length} onClick={save}>{saving ? "Saving…" : `Apply ${approvedIds.length} ${approvedIds.length === 1 ? "suggestion" : "suggestions"}`}</SidebarButton></footer>
             </>}
         </section>
     </div>, document.body);

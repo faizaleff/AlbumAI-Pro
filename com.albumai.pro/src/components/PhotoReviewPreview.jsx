@@ -2,8 +2,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import PhotoImage from "./PhotoImage";
 import {suspendLibraryReviewScrollbars} from "./PopupScrollbars";
-import { photoReviewKey, bindPhotoReviewKeys, bindPhotoReviewPointerFocus, focusPhotoReviewViewport } from "./PhotoReviewKeyboard";
-import { reviewPointer, reviewZoomStep, previewPanelSize, previewGeometry, previewResolution, clampPreviewPan, dragPreviewScale, previewImagePlacement, previewFilmstripWindow, previewClickScale, zoomPreviewAt, reviewPreviewGate } from "./PhotoPreviewModel";
+import { photoReviewKey, bindPhotoReviewKeys, bindPhotoReviewPointerFocus, focusPhotoReviewViewport, refocusPhotoReviewViewport, photoReviewInput, relayPhotoReviewKey } from "./PhotoReviewKeyboard";
+import { reviewPointer, reviewZoomStep, previewPanelSize, previewGeometry, previewResolution, clampPreviewPan, dragPreviewScale, previewImagePlacement, previewFilmstripWindow, previewClickScale, zoomPreviewAt } from "./PhotoPreviewModel";
 import { CullingStatus } from "../services/PhotoCullingService";
 import ImageSourceCapabilityService from "../services/ImageSourceCapabilityService";
 import SoftwareJpegRenderer from "../services/SoftwareJpegRenderer";
@@ -23,7 +23,7 @@ function ReviewIcon({ kind }) {
     </svg>;
 }
 
-export default function PhotoReviewPreview({ photo, photos, index, count, selected, selectionOnly,
+export default function PhotoReviewPreview({ photo, photos, index, count, selected, selectionOnly, workspaceLabel,
     decision, camera, eventLabel, onChangeDecision, onNavigate, onClose }) {
     const dialogRef = useRef(null);
     const closing = useRef(false);
@@ -46,7 +46,7 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
         return previewPanelSize(rect.width, rect.height);
     };
     const [size, setSize] = useState(measurePanel);
-    const [stage, setStage] = useState({ width: size.width - 260, height: size.height - 148 });
+    const [stage, setStage] = useState({ width: size.width - 200, height: size.height - 132 });
     const [view, setView] = useState(null);
     const { scale, offset } = view?.photoId === photo.id ? view : { scale: 1, offset: { x: 0, y: 0 } };
     const [mode, setMode] = useState("pan");
@@ -87,6 +87,9 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
 
     useLayoutEffect(() => {
         const dialog = dialogRef.current;
+        const browserViewportSelector = workspaceLabel === "Arrange Album"
+            ? ".arrange-workspace .photo-browser-viewport"
+            : ".photo-library-workspace .photo-browser-viewport";
         const restoreScrollbars = suspendLibraryReviewScrollbars();
         document.body.classList.add("review-open");
         const focusInside = event => {
@@ -112,7 +115,10 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
             if (closing.current) return;
             if (event.repeat && /^[ fr0-5]$/.test(key)) return;
             const navigation = { arrowleft: -1, arrowup: -1, arrowright: 1, arrowdown: 1, home: "first", end: "last" }[key];
-            if (key === " " || key === "escape") state.requestClose();
+            if (key === " " || key === "escape") {
+                closing.current = true;
+                state.onClose();
+            }
             else if (navigation) state.onNavigate(navigation);
             else if (key === "f") state.onChangeDecision({ favorite: !state.decision.favorite });
             else if (key === "r") state.onChangeDecision({ culling: state.rejected ? CullingStatus.UNRATED : CullingStatus.REJECT });
@@ -128,7 +134,7 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
             [document, "focusin", focusInside]];
         bindings.forEach(([target, name, handler]) => target.addEventListener(name, handler, true));
         const enterTimer = setTimeout(() => { if (!closing.current) setPresented(true); }, 20);
-        focusPhotoReviewViewport(dialog);
+        refocusPhotoReviewViewport(dialog);
         const measure = () => {
             const next = measurePanel();
             setSize(previous => previous.width === next.width && previous.height === next.height ? previous : next);
@@ -150,8 +156,17 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
             bindings.forEach(([target, name, handler]) => target.removeEventListener(name, handler, true));
             restoreScrollbars();
             document.body.classList.remove("review-open");
-            reviewPreviewGate.release();
-            focusPhotoReviewViewport(document.querySelector(".photo-browser-viewport"));
+            // UXP can retain the removed native text control as its active
+            // element until the workspace is visible again on the next paint.
+            const restoreBrowserFocus = () => {
+                const active = document.activeElement;
+                const viewport = document.querySelector(browserViewportSelector);
+                if (!viewport || document.body.classList.contains("review-open") ||
+                    (active && active !== document.body && document.body.contains(active) && !viewport.contains(active))) return;
+                focusPhotoReviewViewport(viewport);
+            };
+            setTimeout(restoreBrowserFocus, 0);
+            setTimeout(restoreBrowserFocus, 100);
         };
     }, []);
 
@@ -273,8 +288,8 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
         ["Camera", `${camera?.tag || "—"} · ${valueText(photo.cameraModel || metadata.cameraModel)}`],
         ["Dimensions", photo.width && photo.height ? `${photo.width} × ${photo.height}` : "Unavailable"],
         ["File size", bytes ? `${(bytes / 1048576).toFixed(1)} MB` : "Unavailable"],
-        ["Event", eventLabel || "Unassigned"],
-        ["Selection", selected ? "Selected" : "Not selected"],
+        ...(eventLabel ? [["Event", eventLabel]] : []),
+        ...(selected === undefined ? [] : [["Selection", selected ? "Selected" : "Not selected"]]),
         ["Review", rejected ? "Rejected" : "Included"]
     ] : [
         ["Make", metadata.cameraMake || photo.cameraMake],
@@ -291,9 +306,13 @@ export default function PhotoReviewPreview({ photo, photos, index, count, select
             onMouseDown={event => { if (event.target === event.currentTarget) requestClose(); }}>
             <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={1} aria-label="Photo preview"
                 className="review-shell review-modal" style={{ width: size.width, height: size.height }}>
+                <div className="photo-review-key-catcher">
+                    <textarea data-photo-review-keys="true" tabIndex={-1} aria-label="Photo preview keyboard controls"
+                        defaultValue="" onKeyDown={relayPhotoReviewKey} onInput={photoReviewInput} />
+                </div>
                 <header className="review-header">
                     <span className="review-title" title={photo.name}>{photo.name || "Photo preview"}</span>
-                    <span className="review-counter">{index + 1} / {count} · {selectionOnly ? "Selected photos" : "Library"}</span>
+                    <span className="review-counter">{index + 1} / {count} · {selectionOnly ? "Selected photos" : workspaceLabel}</span>
                     <button type="button" onClick={requestClose} title="Space / Esc">Close</button>
                 </header>
                 <div className="review-body">

@@ -11,8 +11,8 @@ export function reviewPointer(event, rect) {
 }
 
 export function previewPanelSize(width, height) {
-    return { width: Math.max(1, Math.min(1120, (width || 1160) - 48)),
-        height: Math.max(1, Math.min(720, (height || 768) - 48)) };
+    return { width: Math.max(1, Math.min(960, (width || 992) - 32)),
+        height: Math.max(1, Math.min(620, (height || 652) - 32)) };
 }
 
 export function previewSessionPhotos(visiblePhotos, selectedIds) {

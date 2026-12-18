@@ -1,0 +1,30 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const context={};
+vm.runInNewContext(fs.readFileSync('src/typography/TextBoxGeometry.js','utf8').replace(/export /g,'')+'\nthis.api={normalizeTextBox,nativeTextBox,resizedNativeTextShape,sourceTextBox,resizeTextFrame};',context);
+const {normalizeTextBox,nativeTextBox,resizedNativeTextShape,sourceTextBox,resizeTextFrame}=context.api;
+const plain=x=>JSON.parse(JSON.stringify(x));
+assert.deepEqual(plain(normalizeTextBox({width:.4,height:.2})),{width:.4,height:.2});
+for(const bad of [{width:0,height:.2},{width:2,height:.2},{width:.3,height:NaN},{width:.3,height:.2,extra:true}])assert.equal(normalizeTextBox(bad),null);
+const dims={width:3600,height:2400,resolution:200};
+const descriptor={transform:{xx:.8,xy:0,yx:0,yy:.8},textShape:[{char:{_value:'box'},bounds:{left:0,top:-10,right:400,bottom:200},transform:{xx:1,xy:0,yx:0,yy:1}}]};
+const snapshot=JSON.stringify(descriptor),metrics=nativeTextBox(descriptor,dims);
+assert.ok(Math.abs(metrics.width-888.8888889)<.001);
+const shape=resizedNativeTextShape(descriptor,{width:.4,height:.3},dims);
+assert.equal(JSON.stringify(descriptor),snapshot,'original descriptor stays unchanged');
+const actual=nativeTextBox({...descriptor,textShape:[shape]},dims);
+assert.ok(Math.abs(actual.width-1440)<.001);assert.ok(Math.abs(actual.height-720)<.001);
+assert.equal(shape.bounds.top,-10,'frame resizing preserves the origin');
+const pixels={transform:{xx:2,xy:0,yx:0,yy:2},textShape:[{bounds:Object.fromEntries(Object.entries({left:0,top:0,right:100,bottom:50}).map(([k,v])=>[k,{_unit:'pixelsUnit',_value:v}]))}]};
+assert.equal(nativeTextBox(pixels,dims).width,200,'explicit pixels are not multiplied by resolution');
+assert.ok(Math.abs(sourceTextBox({isParagraphText:true,paragraphBounds:descriptor.textShape[0].bounds,textTransform:descriptor.transform},dims).width-888.8888889/3600)<.001);
+const original={layerId:1,text:'A long paragraph',preset:{fontSize:100},placement:{x:.1,y:.2}};
+for(const handle of ['e','w','n','s','ne','nw','se','sw']){
+ const r=resizeTextFrame({handle,width:200,height:100,box:{width:1000,height:500},position:{x:.1,y:.2},value:original},handle.includes('w')?-50:50,handle.includes('n')?-20:20);
+ assert.equal(r.value.preset.fontSize,100,'font stays fixed for '+handle);
+ assert.equal(r.value.text,original.text);
+ assert.ok(r.value.textBox.width>0&&r.value.textBox.height>0);
+ if(/[ew]/.test(handle))assert.equal(r.width,250);
+}
+const small=resizeTextFrame({handle:'se',width:200,height:100,box:{width:1000,height:500},position:{x:.1,y:.2},value:original},-999,-999);
+assert.equal(small.width,16);assert.equal(small.height,16);
+console.log('Text frame geometry PASS — units, normalization, wrapping frame dimensions, and eight handles.');

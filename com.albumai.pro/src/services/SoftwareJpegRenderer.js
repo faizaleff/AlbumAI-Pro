@@ -1,5 +1,6 @@
 import { Buffer as JpegBuffer } from "../utils/JpegBuffer";
-import { previewPixelBlob } from "../utils/PreviewPixels";
+import encodeJpeg from "jpeg-js/lib/encoder";
+import { rgbaPng } from "../utils/PreviewPixels";
 import decodeCooperativeJpeg from "../utils/CooperativeJpegDecoder";
 import PhotoBrowserPerformance from "./PhotoBrowserPerformance";
 
@@ -327,6 +328,7 @@ function decodeJpeg(binary, embedded, maxEdge, lifecycle, cacheKey) {
     return decodeCooperativeJpeg(binaryView(binary), {
         maxEdge,
         cacheKey,
+        workSliceMs: maxEdge <= 1024 ? 16 : 8,
         checkCancelled: () => lifecycle?.throwIfCancelled?.("during-jpeg-decode"),
         useTArray: true,
         formatAsRGBA: false,
@@ -586,6 +588,7 @@ class SoftwareJpegRenderer {
         maxEdge,
         embeddedOnly = false,
         pixelsOnly = false,
+        thumbnailJpeg = false,
         cacheKey = null,
         lifecycle = null
     }) {
@@ -608,14 +611,25 @@ class SoftwareJpegRenderer {
             // Entropy decoding is cooperative; RGB output is target-sized.
             if (inspected.embedded) {
                 try {
-                    decoded = await decodeJpeg(
+                    const embedded = inspectJpegMetadata(inspected.embedded);
+                    const edge = Math.max(embedded.width, embedded.height);
+                    if (embeddedOnly && !pixelsOnly && inspected.orientation === 1 &&
+                        embedded.orientation === 1 && edge > 0 && edge <= 256) {
+                        const blob = new Blob([inspected.embedded], { type: "image/jpeg" });
+                        lifecycle?.throwIfCancelled?.("before-object-url");
+                        const source = URL.createObjectURL(blob);
+                        PhotoBrowserPerformance.trackObjectUrl(source);
+                        return {
+                            source, width: embedded.width, height: embedded.height,
+                            format: blob.type, strategy: "embedded-exif-jpeg",
+                            ownedObjectUrl: true, reduced: true
+                        };
+                    }
+                    if (embeddedOnly || edge >= maxEdge) decoded = await decodeJpeg(
                         inspected.embedded,
                         true, decodeEdge, lifecycle
                     );
-                    if (!embeddedOnly && decoded && Math.max(decoded.width, decoded.height) < maxEdge) {
-                        decoded = null;
-                        input = "full-jpeg";
-                    }
+                    if (!decoded) input = "full-jpeg";
                 } catch (error) {
                     if (error?.name === "StaleImageRequestError") throw error;
                     input = "full-jpeg";
@@ -678,8 +692,12 @@ class SoftwareJpegRenderer {
             decoded = null;
 
             if (pixelsOnly) return {data:resized, width:dimensions.width, height:dimensions.height};
-            const blob = await previewPixelBlob(resized, dimensions.width, dimensions.height,
-                () => lifecycle?.throwIfCancelled?.("during-pixel-output"));
+            const jpeg = thumbnailJpeg ? encodeJpeg({
+                data: resized, width: dimensions.width, height: dimensions.height
+            }, 88).data : null;
+            const blob = jpeg ? new Blob([jpeg], {type: "image/jpeg"})
+                : await rgbaPng(resized, dimensions.width, dimensions.height,
+                    () => lifecycle?.throwIfCancelled?.("during-pixel-output"));
             lifecycle?.throwIfCancelled?.("before-object-url");
             const source = URL.createObjectURL(blob);
             PhotoBrowserPerformance.trackObjectUrl(source);
@@ -704,6 +722,7 @@ class SoftwareJpegRenderer {
                 width: dimensions.width,
                 height: dimensions.height,
                 format: blob.type,
+                ...(jpeg ? {bytes: jpeg} : {}),
                 strategy: input === "embedded-exif"
                     ? "embedded-exif-jpeg"
                     : "full-jpeg-software",

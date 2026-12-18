@@ -1,8 +1,11 @@
+import {normalizeSlotLayout} from "./SlotLayout";
 import { normalizeTypographyAssignmentIntent } from "../typography/TypographyAssignmentIntent";
 
 export function normalizePhotoPosition(value) {
     const clamp = (n, fallback, min, max) => typeof n === "number" && Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
-    return {x: clamp(value?.x, 0, -3, 3), y: clamp(value?.y, 0, -3, 3), zoom: clamp(value?.zoom, 1, 1, 3)};
+    const zoom = typeof value?.zoom === "number" && Number.isFinite(value.zoom) && value.zoom > 0
+        ? Math.min(3, value.zoom) : 1;
+    return {x: clamp(value?.x, 0, -3, 3), y: clamp(value?.y, 0, -3, 3), zoom};
 }
 
 export const ALBUM_SCHEMA_VERSION = 1;
@@ -63,13 +66,13 @@ export const AlbumSheetMutationReason = Object.freeze({
     NO_CHANGE: "NO_CHANGE"
 });
 
-const MAX_SHEETS = 500;
+export const MAX_SHEETS = 500;
 const MAX_IDENTIFIER_LENGTH = 120;
 const MAX_LABEL_LENGTH = 160;
 const MAX_HISTORY_SNAPSHOTS = 20;
 const MAX_TYPOGRAPHY_ASSIGNMENTS = 500;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const SHEET_FIELDS = new Set(["id", "templateId", "label", "slots", "typographyAssignments"]);
+const SHEET_FIELDS = new Set(["id", "templateId", "label", "slots", "typographyAssignments", "slotLayout", "continuationOf"]);
 
 export function createEmptyAlbum() {
 
@@ -121,10 +124,33 @@ export function inspectAlbum(album) {
         reasonCodes: Object.freeze([]),
         album: freezeAlbum({
             schemaVersion: ALBUM_SCHEMA_VERSION,
-            sheets
+            sheets: orderContinuations(sheets)
         })
     });
 
+}
+
+// Continuations travel with their source spread when storyboard order changes.
+function orderContinuations(sheets) {
+    if (!sheets.some(sheet => sheet.continuationOf)) return sheets;
+    const ids = new Set(sheets.map(sheet => sheet.id));
+    const children = new Map();
+    for (const sheet of sheets) {
+        if (!ids.has(sheet.continuationOf)) continue;
+        const group = children.get(sheet.continuationOf) || [];
+        group.push(sheet);
+        children.set(sheet.continuationOf, group);
+    }
+    const ordered = [], visited = new Set();
+    const append = sheet => {
+        if (visited.has(sheet.id)) return;
+        visited.add(sheet.id);
+        ordered.push(sheet);
+        for (const continued of children.get(sheet.id) || []) append(continued);
+    };
+    for (const sheet of sheets) if (!ids.has(sheet.continuationOf)) append(sheet);
+    for (const sheet of sheets) append(sheet);
+    return ordered;
 }
 
 /**
@@ -257,7 +283,8 @@ export function applyAlbumSheetMutation(album, mutation, options = {}) {
             if (sheetIndex < 0) {
                 return mutationRejected([AlbumSheetMutationReason.SHEET_NOT_FOUND], inspected.album);
             }
-            nextSheets = sheets.filter(sheet => sheet.id !== mutation.sheetId);
+            nextSheets = sheets.filter(sheet => sheet.id !== mutation.sheetId).map(sheet =>
+                sheet.continuationOf === mutation.sheetId ? {...sheet, continuationOf: undefined} : sheet);
             break;
 
         case AlbumSheetMutationIntent.RENAME: {
@@ -309,13 +336,19 @@ export function applyAlbumSheetMutation(album, mutation, options = {}) {
             const source = sheets[sheetIndex];
             const candidate = inspectSheet({
                 ...source,
+                continuationOf: undefined,
                 id: mutation.newSheetId
             }, new Set(sheets.map(sheet => sheet.id)));
 
             if (!candidate.valid) {
                 return mutationRejected(candidate.reasonCodes, inspected.album);
             }
-            nextSheets = [...sheets, candidate.sheet];
+            const targetIndex = mutation.targetIndex ?? sheetIndex + 1;
+            if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex > sheets.length) {
+                return mutationRejected([AlbumSheetMutationReason.INVALID_TARGET_POSITION], inspected.album);
+            }
+            nextSheets = [...sheets];
+            nextSheets.splice(targetIndex, 0, candidate.sheet);
             break;
         }
 
@@ -633,6 +666,17 @@ function inspectSheet(sheet, ids) {
     if (sheet.label != null) {
         normalized.label = sheet.label.trim();
     }
+    if (sheet.continuationOf != null) {
+        if (!isIdentifier(sheet.continuationOf) || sheet.continuationOf === sheet.id) {
+            return invalid(AlbumSheetReason.INVALID_SHEET);
+        }
+        normalized.continuationOf = sheet.continuationOf;
+    }
+
+    try {
+        const layout=normalizeSlotLayout(sheet.slotLayout);
+        if(layout.length) normalized.slotLayout=Object.freeze(layout);
+    } catch (_) { return invalid(AlbumSheetReason.INVALID_SHEET); }
 
     if (Array.isArray(sheet.slots)) {
         const validSlots = [];
@@ -644,7 +688,11 @@ function inspectSheet(sheet, ids) {
                 ["center", "top", "bottom", "left", "right"].includes(slot.cropFocus)
                 ? slot.cropFocus
                 : "center";
-            validSlots.push(Object.freeze({ slotId, photoId, cropFocus, ...(slot.position ? {position: Object.freeze(normalizePhotoPosition(slot.position))} : {}) }));
+            validSlots.push(Object.freeze({
+                slotId, photoId, cropFocus,
+                ...(slot.fitMode === "fit" ? {fitMode: "fit"} : {}),
+                ...(slot.position ? {position: Object.freeze(normalizePhotoPosition(slot.position))} : {})
+            }));
         }
         if (validSlots.length > 0) {
             normalized.slots = Object.freeze(validSlots);
@@ -691,6 +739,7 @@ function slotsEqual(left = [], right = []) {
         String(slot.slotId) === String(r[i].slotId) &&
         String(slot.photoId) === String(r[i].photoId) &&
         String(slot.cropFocus || "center") === String(r[i].cropFocus || "center") &&
+        (slot.fitMode || "fill") === (r[i].fitMode || "fill") &&
         JSON.stringify(slot.position || null) === JSON.stringify(r[i].position || null)
     );
 }
@@ -727,7 +776,9 @@ function albumsEqual(left, right) {
             sheet.id === right.sheets[index].id &&
             sheet.templateId === right.sheets[index].templateId &&
             sheet.label === right.sheets[index].label &&
+            sheet.continuationOf === right.sheets[index].continuationOf &&
             slotsEqual(sheet.slots, right.sheets[index].slots) &&
+            JSON.stringify(sheet.slotLayout || []) === JSON.stringify(right.sheets[index].slotLayout || []) &&
             typographyEqual(sheet.typographyAssignments, right.sheets[index].typographyAssignments)
         );
 

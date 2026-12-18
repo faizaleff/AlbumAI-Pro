@@ -35,30 +35,56 @@ export async function openWeddingFolder() {
 
 }
 
-export async function importPhotoFolder(folder) {
+async function listPhotoSourceFiles(folder) {
+    const folders = [...(folder.photoSourceFolders || [folder])];
+    const visitedFolders = new Set();
+    const files = new Map();
+
+    for (const source of folders) {
+        const key = source.nativePath || source;
+        if (visitedFolders.has(key)) continue;
+        visitedFolders.add(key);
+        for (const entry of await source.getEntries()) {
+            if (entry.isFolder) folders.push(entry);
+            else files.set(entry.nativePath || entry, entry);
+        }
+    }
+
+    return [...files.values()];
+}
+
+export async function importPhotoFolder(folder, {onProgress, cachedFileFacts} = {}) {
 
     if (!folder) {
         return null;
     }
 
     PhotoBrowserPerformance.markEnumerationStart();
-    const files = await folder.getEntries();
+    const files = await listPhotoSourceFiles(folder);
     PhotoBrowserPerformance.markEnumerationComplete();
 
     // Filter entries before constructing models or reading image data.
     PhotoBrowserPerformance.markFilteringStart();
-    const regularFiles = files.filter(file => !file.isFolder);
-    const imageFiles = regularFiles.filter(
-        file => !file.isFolder && isImage(file.name)
-    );
+    const imageFiles = files.filter(file => isImage(file.name));
     const browserRenderableFiles = imageFiles.filter(
         file => isBrowserRenderableImage(file)
     );
     PhotoBrowserPerformance.markFilteringComplete();
     PhotoBrowserPerformance.markMetadataStart();
-    const images = await Promise.all(imageFiles.map(async file => {
-        const photo = new Photo(file);
-
+    let completed = 0;
+    const photos = imageFiles.map(file => new Photo(file));
+    const pending = photos.filter(photo => {
+        const saved = cachedFileFacts?.get(photo.id);
+        if (!saved || !(Number(saved.fileSize) > 0) || !Number.isFinite(new Date(saved.modified || 0).getTime()) ||
+            !saved.modified) return true;
+        photo.fileSize = saved.fileSize;
+        photo.created = saved.created;
+        photo.modified = saved.modified;
+        return false;
+    });
+    if (pending.length) onProgress?.({phase: "reading", total: pending.length, completed});
+    await Promise.all(pending.map(async photo => {
+        const file = photo.file;
         if (typeof file?.getMetadata === "function") {
             try {
                 const metadata = await file.getMetadata();
@@ -77,15 +103,18 @@ export async function importPhotoFolder(folder) {
             }
         }
 
-        return photo;
+        completed++;
+        if (completed % 12 === 0 || completed === pending.length) {
+            onProgress?.({phase: "reading", total: pending.length, completed});
+        }
     }));
-    PhotoBrowserPerformance.markModelsComplete(images.length);
+    PhotoBrowserPerformance.markModelsComplete(photos.length);
 
     return {
         folder,
-        images,
+        images: photos,
         statistics: Object.freeze({
-            totalFiles: regularFiles.length,
+            totalFiles: files.length,
             recognizedImages: imageFiles.length,
             browserRenderableImages: browserRenderableFiles.length,
             unsupportedRecognizedImages:

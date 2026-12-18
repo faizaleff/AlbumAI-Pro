@@ -1,8 +1,10 @@
+import ProjectThumbnailCache from "../cache/ProjectThumbnailCache";
 import ThumbnailCache from "../cache/ThumbnailCache";
 import BrowserDecodeScheduler from "./BrowserDecodeScheduler";
 import ImageSourceCapabilityService from "./ImageSourceCapabilityService";
 import PhotoBrowserPerformance from "./PhotoBrowserPerformance";
 import { getCanonicalPhotoEntry } from "./PhotoFileEntry";
+import { previewBase64 } from "../utils/PreviewPixels";
 
 const MAX_DIAGNOSTIC_SAMPLES = 10;
 const PROFILE_CONFIGURATION = Object.freeze({
@@ -11,7 +13,7 @@ const PROFILE_CONFIGURATION = Object.freeze({
         successEvent: "THUMBNAIL_DRAFT_SUCCESS", failureEvent: "THUMBNAIL_DRAFT_UNAVAILABLE"
     },
     thumbnail: {
-        suffix: "thumb-512-v6",
+        suffix: "thumb-512-jpeg-v7",
         maxEdge: 512,
         quality: 0.75,
         priority: 1,
@@ -129,6 +131,8 @@ export class ThumbnailService {
     constructor() {
 
         this.generation = 0;
+        this.projectThumbnailCache = new ProjectThumbnailCache();
+        this.savedThumbnailSampleGeneration = null;
         this.workspaceGeneration = 0;
         this.acceptingRequests = false;
         this.inFlight = new Map();
@@ -252,6 +256,7 @@ export class ThumbnailService {
                         {
                             maxEdge: configuration.maxEdge,
                             embeddedOnly: configuration.embeddedOnly,
+                            thumbnailJpeg: profile === "thumbnail",
                             quality: configuration.quality,
                             lifecycle,
                             resolveCachedSource: contentIdentity => {
@@ -298,8 +303,11 @@ export class ThumbnailService {
                                 profile
                             ) ||
                             key;
-                        ThumbnailCache.set(cacheKey, result.source, (result.width || configuration.maxEdge) *
-                            (result.height || configuration.maxEdge) * 4);
+                        ThumbnailCache.set(cacheKey, result.source, result.bytes?.byteLength ??
+                            (result.width || configuration.maxEdge) * (result.height || configuration.maxEdge) * 4);
+                        if (profile === "thumbnail" && result.bytes) {
+                            void this.projectThumbnailCache.write(key, result);
+                        }
                         this.setCacheAlias(key, cacheKey);
                         if (profile === "preview" || profile.startsWith("review-")) {
                             this.limitReviewCache(cacheKey, (result.width || configuration.maxEdge) *
@@ -414,6 +422,43 @@ export class ThumbnailService {
 
     }
 
+    setProjectThumbnailFolder(folder) {
+        this.projectThumbnailCache.folder = folder || null;
+    }
+
+    async loadSavedThumbnail(photo, workspaceGeneration) {
+        const key = getThumbnailCacheKey(photo);
+        if (!key || !this.isWorkspaceGenerationCurrent(workspaceGeneration)) return null;
+        const cached = this.getCachedSource(key);
+        if (cached) return cached;
+        const measure = this.savedThumbnailSampleGeneration !== workspaceGeneration;
+        if (measure) this.savedThumbnailSampleGeneration = workspaceGeneration;
+        const started = measure ? PhotoBrowserPerformance.timestamp() : null;
+        const stages = measure ? {} : null;
+        let checkpoint = started;
+        const recordStage = measure ? (stage, value) => {
+            if (value !== undefined) {
+                stages[stage] = value;
+                return;
+            }
+            const completed = PhotoBrowserPerformance.timestamp();
+            stages[stage] = (stages[stage] || 0) + PhotoBrowserPerformance.duration(checkpoint, completed);
+            checkpoint = completed;
+        } : undefined;
+        const saved = await this.projectThumbnailCache.read(key, recordStage,
+            () => this.isWorkspaceGenerationCurrent(workspaceGeneration));
+        if (measure && this.isWorkspaceGenerationCurrent(workspaceGeneration)) {
+            PhotoBrowserPerformance.recordSavedThumbnailLookup(started, Boolean(saved), stages);
+        }
+        if (!saved || !this.isWorkspaceGenerationCurrent(workspaceGeneration)) return null;
+        const existing = this.getCachedSource(key);
+        if (existing) return existing;
+        const source = `data:image/jpeg;base64,${previewBase64(saved.bytes)}`;
+        ThumbnailCache.set(key, source, source.length * 2);
+        this.loadStates.set(key, "ready");
+        return source;
+    }
+
     getThumbnail(photo, options = {}) {
 
         return this.getSource(photo, {
@@ -442,7 +487,10 @@ export class ThumbnailService {
         return () => {
             const remaining = (this.requestUsers.get(key) || 1) - 1;
             if (remaining) this.requestUsers.set(key, remaining);
-            else { this.requestUsers.delete(key); BrowserDecodeScheduler.cancel(key); }
+            else {
+                this.requestUsers.delete(key);
+                BrowserDecodeScheduler.cancel(key, {queuedOnly: profile === "thumbnail" || profile === "draft"});
+            }
         };
     }
 

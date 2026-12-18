@@ -841,6 +841,41 @@ async function run() {
         assert.strictEqual(result.images[0].modified, modified);
     });
 
+    await test("warm folder reopen avoids file stats and explicit refresh checks revisions", async () => {
+        let reads = 0;
+        const file = {name: "cached.jpg", nativePath: "/wedding/cached.jpg",
+            getMetadata: async () => { reads++; return {size: 2000, dateModified: new Date("2026-12-15")}; }};
+        const source = {name: "Wedding", getEntries: async () => [file]};
+        const cachedFileFacts = new Map([[file.nativePath, {fileSize: 1000, modified: "2026-12-14T00:00:00.000Z"}]]);
+        const progress = [];
+        const reopened = await importPhotoFolder(source, {cachedFileFacts, onProgress: status => progress.push(status)});
+        assert.strictEqual(reopened.images[0].file, file, "reopen still has a live file entry");
+        assert.strictEqual(reopened.images[0].fileSize, 1000);
+        assert.strictEqual(reads, 0);
+        assert.deepStrictEqual(progress, []);
+        const refreshed = await importPhotoFolder(source);
+        assert.strictEqual(reads, 1);
+        assert.strictEqual(refreshed.images[0].fileSize, 2000);
+    });
+
+    await test("Photo import scans nested sources and deduplicates paths without merging matching names", async () => {
+        const makeFile = (nativePath, name) => ({name, nativePath});
+        const makeFolder = (nativePath, entries) => ({nativePath, isFolder: true, getEntries: async () => entries});
+        const nested = makeFolder("/wedding/reception/candids", [
+            makeFile("/wedding/reception/candids/same.JPG", "same.JPG"),
+            makeFile("/wedding/reception/candids/readme.txt", "readme.txt")
+        ]);
+        const reception = makeFolder("/wedding/reception", [nested]);
+        const root = makeFolder("/wedding", [makeFile("/wedding/same.JPG", "same.JPG"), reception]);
+        const source = {photoSourceFolders: [root, reception]};
+        const result = await importPhotoFolder(source);
+        assert.deepStrictEqual(result.images.map(photo => photo.id), [
+            "/wedding/same.JPG", "/wedding/reception/candids/same.JPG"
+        ]);
+        assert.strictEqual(result.statistics.totalFiles, 3);
+        assert.strictEqual(result.statistics.browserRenderableImages, 2);
+    });
+
     await test("Add Folder retains old photos, assignments and decisions across refresh and reopen", async () => {
         const oldFolder = folder("original"), extra = folder("extra");
         const original = { id: "/original/one.jpg", name: "one.jpg", modified: 1 };

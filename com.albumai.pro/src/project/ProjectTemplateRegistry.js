@@ -85,11 +85,9 @@ export default class ProjectTemplateRegistry {
     }
 
     add(file, validationState = TemplateRegistryValidationState.UNKNOWN, options = {}) {
-        // Templates are project-owned files, so their file name is the durable,
-        // project-relative reference; native paths are intentionally not persisted.
-        const fileReference = String(file?.name || "");
+        const fileReference = String(options.fileReference || file?.name || "");
         if (!fileReference) throw new Error("Select a PSD template file.");
-        if (this.entries.some(entry => entry.fileReference === fileReference || entry.fileName === file?.name)) {
+        if (this.entries.some(entry => entry.fileReference === fileReference)) {
             throw new Error("That PSD is already registered with this project.");
         }
         const smartObjects = Array.isArray(options?.smartObjects) && options.smartObjects.length > 0

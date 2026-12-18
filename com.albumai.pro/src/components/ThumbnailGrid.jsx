@@ -14,7 +14,7 @@ import ThumbnailCard, {
     StarRatingIcon
 } from "./ThumbnailCard";
 import PhotoImage from "./PhotoImage";
-import { focusPhotoReviewViewport, photoNavigationEntry } from "./PhotoReviewKeyboard";
+import { refocusPhotoReviewViewport, photoReviewInput, relayPhotoReviewKey, photoNavigationEntry } from "./PhotoReviewKeyboard";
 import App from "../app/AppController";
 import RefreshService from "../services/RefreshService";
 import PhotoBrowserPerformance from "../services/PhotoBrowserPerformance";
@@ -31,7 +31,7 @@ const LIST_ROW_GAP = 6;
 const LIST_OVERSCAN_ROWS = 3;
 const LIST_NAME_COLUMN_DEFAULT = 260;
 const LIST_METADATA_TRACK_WIDTH = 238;
-const LIST_REVIEW_ZONE_WIDTH = 286;
+const LIST_REVIEW_ZONE_WIDTH = 180;
 const LIST_NAME_COLUMN_MIN = 220;
 const LIST_NAME_COLUMN_MAX = 720;
 const GROUP_HEADER_HEIGHT = 30;
@@ -70,21 +70,23 @@ function boundedListNameColumnWidth(value) {
 export function buildPhotoBrowserGroups(
     photos = [],
     groupLabelForPhoto = () => "",
-    groupMode = "none"
+    groupMode = "none",
+    groupKeyForPhoto
 ) {
     if (groupMode === "none") return [];
     const groups = [];
     const byLabel = new Map();
     for (const photo of photos) {
         const label = String(groupLabelForPhoto(photo) || "Unassigned");
-        let group = byLabel.get(label);
+        const identity = groupKeyForPhoto?.(photo) || label;
+        let group = byLabel.get(identity);
         if (!group) {
             group = {
-                key: `${groupMode}:${label}`,
+                key: `${groupMode}:${identity}`,
                 label,
                 photos: []
             };
-            byLabel.set(label, group);
+            byLabel.set(identity, group);
             groups.push(group);
         }
         group.photos.push(photo);
@@ -100,7 +102,8 @@ export function calculateGroupedPhotoBrowserWindow({
     viewportWidth,
     viewportHeight,
     scrollTop: requestedScrollTop,
-    thumbnailSize = ICON_WIDTH
+    thumbnailSize = ICON_WIDTH,
+    groupHeaderHeight = GROUP_HEADER_HEIGHT
 }) {
     const dimensions = iconDimensions(thumbnailSize);
     const isList = viewMode === "list";
@@ -121,9 +124,9 @@ export function calculateGroupedPhotoBrowserWindow({
             count: group.photos.length,
             collapsed,
             top,
-            height: GROUP_HEADER_HEIGHT
+            height: groupHeaderHeight
         });
-        top += GROUP_HEADER_HEIGHT;
+        top += groupHeaderHeight;
         if (collapsed) {
             top += GROUP_SECTION_GAP;
             return;
@@ -260,25 +263,29 @@ function usePhotoItemState(photo) {
     return state;
 }
 
-const IconsPhotoItem = React.memo(function IconsPhotoItem({ photo, onPhotoClick, onContextMenu, style, focused, viewMode, visible, decision, cameraIdentity, eventLabel, onPhotoDecisionChange }) {
+const IconsPhotoItem = React.memo(function IconsPhotoItem({ photo, onPhotoClick, onContextMenu, style, focused, viewMode, visible, decision, cameraIdentity, eventLabel, onPhotoDecisionChange, selected, sequenceNumber }) {
     PhotoBrowserPerformance.recordRender("IconsPhotoItem");
     const state = usePhotoItemState(photo);
-    return <div data-pid={photo.id} className={`photo-grid-item${focused ? " is-focused" : ""}`} style={style}><ThumbnailCard photo={photo} onClick={onPhotoClick} onContextMenu={onContextMenu} compact thumbnailRevision={state.thumbnailRevision} loading={state.loading} selected={state.selected} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} eventLabel={eventLabel} onDecisionChange={onPhotoDecisionChange} /></div>;
+    return <div data-pid={photo.id} className={`photo-grid-item${focused ? " is-focused" : ""}`} style={style}><ThumbnailCard photo={photo} onClick={onPhotoClick} onContextMenu={onContextMenu} compact thumbnailRevision={state.thumbnailRevision} loading={state.loading} selected={selected ?? state.selected} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} eventLabel={eventLabel} onDecisionChange={onPhotoDecisionChange} />
+        {sequenceNumber != null && <span className="arrange-photo-number"
+            aria-label={`Sequence ${sequenceNumber}`}>{sequenceNumber}</span>}
+    </div>;
 });
 
-const ListPhotoRow = React.memo(function ListPhotoRow({ photo, onPhotoClick, onContextMenu, style, focused, viewMode, visible, decision, cameraIdentity, eventLabel, nameColumnWidth, metadataScrollLeft, onPhotoDecisionChange }) {
+const ListPhotoRow = React.memo(function ListPhotoRow({ photo, onPhotoClick, onContextMenu, style, focused, viewMode, visible, decision, cameraIdentity, nameColumnWidth, metadataScrollLeft, onPhotoDecisionChange, selected, sequenceNumber }) {
     PhotoBrowserPerformance.recordRender("ListPhotoRow");
     const state = usePhotoItemState(photo);
     const [hoverRating, setHoverRating] = useState(0);
     const rejected = decision?.culling?.toLowerCase() === "reject";
     const displayedRating = hoverRating || decision.rating || 0;
+    const isSelected = selected ?? state.selected;
     const handleClick = useCallback(event => onPhotoClick(photo, event), [photo, onPhotoClick]);
     const handleContextMenu = useCallback(event => {
         event.preventDefault();
         event.stopPropagation();
         onContextMenu?.(event, photo);
     }, [photo, onContextMenu]);
-    return <div data-pid={photo.id} onClick={handleClick} onContextMenu={handleContextMenu} role="option" aria-selected={state.selected} className={`photo-list-row${state.selected ? " is-selected" : ""}${focused ? " is-focused" : ""}${rejected ? " is-rejected" : ""}`} style={style}>
+    return <div data-pid={photo.id} onClick={handleClick} onContextMenu={handleContextMenu} role="option" aria-selected={isSelected} className={`photo-list-row${isSelected ? " is-selected" : ""}${focused ? " is-focused" : ""}${rejected ? " is-rejected" : ""}`} style={style}>
         <div
             className="photo-list-identity"
             style={nameColumnWidth == null ? undefined : {
@@ -287,6 +294,7 @@ const ListPhotoRow = React.memo(function ListPhotoRow({ photo, onPhotoClick, onC
                 minWidth: nameColumnWidth
             }}
         >
+            {sequenceNumber != null && <span className="arrange-list-number" aria-label={`Sequence ${sequenceNumber}`}>{sequenceNumber}</span>}
             <div className="photo-list-thumbnail">
                 <PhotoImage photo={photo} profile="thumbnail" priority={visible ? 1 : 2} role="browser" onImageLoad={() => PhotoBrowserPerformance.thumbnailVisible(photo.id)} fallback={status => <div className="photo-list-thumbnail-fallback">{status === "loading" ? "…" : "▧"}</div>} style={LIST_IMAGE_STYLE} />
                 {rejected && (
@@ -392,7 +400,6 @@ const ListPhotoRow = React.memo(function ListPhotoRow({ photo, onPhotoClick, onC
                     {cameraIdentity?.tag || "—"}
                 </span>
             </div>
-            <div className="photo-list-event" title={eventLabel || "Unassigned"}>{eventLabel || "Unassigned"}</div>
         </div>
     </div>;
 });
@@ -408,7 +415,7 @@ function equalWindow(left, right) {
 }
 
 function iconDimensions(requestedWidth = ICON_WIDTH) {
-    const width = Math.max(124, Math.min(172, Number(requestedWidth) || ICON_WIDTH));
+    const width = Math.max(124, Math.min(248, Number(requestedWidth) || ICON_WIDTH));
     const height = width + (ICON_HEIGHT - ICON_WIDTH);
     return { width, height, rowHeight: height + ICON_GAP };
 }
@@ -524,10 +531,14 @@ function ThumbnailGrid({
     cameraIdentityForPhoto = () => null,
     groupMode = "none",
     groupLabelForPhoto = () => "",
+    groupKeyForPhoto,
+    renderGroupActions,
     eventLabelForPhoto = () => "",
     sort = { field: "name", direction: "asc" },
     thumbnailSize = ICON_WIDTH,
     onSortChange,
+    selectedIds,
+    sequenceNumbers,
     onPhotoDecisionChange
 }) {
     PhotoBrowserPerformance.recordRender("ThumbnailGrid");
@@ -551,11 +562,13 @@ function ThumbnailGrid({
     const effectiveListNameColumnWidth = listNameColumnWidth ??
         LIST_NAME_COLUMN_DEFAULT;
     const groupingEnabled = groupMode !== "none";
+    const groupHeaderHeight = renderGroupActions ? 36 : GROUP_HEADER_HEIGHT;
     const photoGroups = useMemo(() => buildPhotoBrowserGroups(
         photos,
         groupLabelForPhoto,
-        groupMode
-    ), [groupLabelForPhoto, groupMode, photos]);
+        groupMode,
+        groupKeyForPhoto
+    ), [groupKeyForPhoto, groupLabelForPhoto, groupMode, photos]);
     // UXP can publish photos before the viewport has a measurable size.
     // Bootstrap a bounded window for both views so neither Icons nor List can
     // render a transient empty browser before the layout pass replaces it.
@@ -570,7 +583,7 @@ function ThumbnailGrid({
                 viewportWidth: 800,
                 viewportHeight: 240,
                 scrollTop: 0,
-                thumbnailSize
+                thumbnailSize, groupHeaderHeight
             })
             : bootstrapWindow(photos, viewMode, reducedProfiles, thumbnailSize))
         : windowState;
@@ -589,7 +602,7 @@ function ThumbnailGrid({
     }, [groupMode]);
 
     const handlePhotoClick = useCallback((photo, event) => {
-        focusPhotoReviewViewport(viewportRef.current);
+        refocusPhotoReviewViewport(viewportRef.current);
         if (typeof onPhotoInteraction === "function") {
             onPhotoInteraction(photo, event);
             return;
@@ -674,7 +687,7 @@ function ThumbnailGrid({
                 viewportWidth,
                 viewportHeight,
                 scrollTop: viewport.scrollTop,
-                thumbnailSize
+                thumbnailSize, groupHeaderHeight
             })
             : calculatePhotoBrowserWindow({
                 photoCount: photos.length,
@@ -717,7 +730,7 @@ function ThumbnailGrid({
             setWindowState(next);
         }
         return changed;
-    }, [collapsedGroupKeys, groupingEnabled, photoGroups, photos, reducedProfiles, thumbnailSize, viewMode]);
+    }, [collapsedGroupKeys, groupHeaderHeight, groupingEnabled, photoGroups, photos, reducedProfiles, thumbnailSize, viewMode]);
 
     useLayoutEffect(() => {
         if (!navigationRef) return undefined;
@@ -730,7 +743,7 @@ function ThumbnailGrid({
             const entries = groupingEnabled
                 ? calculateGroupedPhotoBrowserWindow({ groups: photoGroups, collapsedGroupKeys, viewMode,
                     reducedProfiles, viewportWidth: libraryScrollSize(viewport, "clientWidth"), viewportHeight: libraryScrollSize(viewport, "clientHeight"),
-                    scrollTop: viewport.scrollTop, thumbnailSize }).allEntries.filter(entry => entry.type === "photo")
+                    scrollTop: viewport.scrollTop, thumbnailSize, groupHeaderHeight }).allEntries.filter(entry => entry.type === "photo")
                 : photos.map((photo, index) => ({ photo,
                     top: viewMode === "list" ? index * LIST_ROW_HEIGHT : ICON_PADDING + Math.floor(index / columns) * dimensions.rowHeight,
                     left: (index % columns) * (dimensions.width + ICON_GAP),
@@ -747,7 +760,7 @@ function ThumbnailGrid({
         };
         return () => { navigationRef.current = null; };
     }, [navigationRef, calculateWindow, collapsedGroupKeys, groupingEnabled, photoGroups, photos,
-        reducedProfiles, thumbnailSize, viewMode, dimensions.width, dimensions.height, dimensions.rowHeight]);
+        reducedProfiles, thumbnailSize, viewMode, groupHeaderHeight, dimensions.width, dimensions.height, dimensions.rowHeight]);
 
     const scheduleWindow = useCallback(event => {
         // Photoshop UXP can defer or drop requestAnimationFrame callbacks
@@ -854,41 +867,36 @@ function ThumbnailGrid({
         const decision = decisionForPhoto(photo);
         const cameraIdentity = cameraIdentityForPhoto(photo);
         if (viewMode === "list") {
-            items.push(<ListPhotoRow key={key} photo={photo} onPhotoClick={handlePhotoClick} onContextMenu={onContextMenu} focused={photo.id === focusedPhotoId} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} eventLabel={eventLabelForPhoto(photo)} nameColumnWidth={effectiveListNameColumnWidth} metadataScrollLeft={metadataScrollLeft} onPhotoDecisionChange={onPhotoDecisionChange} style={{ position: "absolute", top: position.top + LIST_ROW_GAP / 2, left: 0, right: 0, height: LIST_ROW_HEIGHT - LIST_ROW_GAP }} />);
+            items.push(<ListPhotoRow key={key} photo={photo} onPhotoClick={handlePhotoClick} onContextMenu={onContextMenu} focused={photo.id === focusedPhotoId} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} selected={selectedIds?.has(photo.id)} sequenceNumber={sequenceNumbers?.get(photo.id)} nameColumnWidth={effectiveListNameColumnWidth} metadataScrollLeft={metadataScrollLeft} onPhotoDecisionChange={onPhotoDecisionChange} style={{ position: "absolute", top: position.top + LIST_ROW_GAP / 2, left: 0, right: 0, height: LIST_ROW_HEIGHT - LIST_ROW_GAP }} />);
         } else {
-            items.push(<IconsPhotoItem key={key} photo={photo} onPhotoClick={handlePhotoClick} onContextMenu={onContextMenu} focused={photo.id === focusedPhotoId} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} eventLabel={eventLabelForPhoto(photo)} onPhotoDecisionChange={onPhotoDecisionChange} style={{ position: "absolute", left: position.left, top: position.top, width: dimensions.width, height: dimensions.height }} />);
+            items.push(<IconsPhotoItem key={key} photo={photo} selected={selectedIds?.has(photo.id)} sequenceNumber={sequenceNumbers?.get(photo.id)} onPhotoClick={handlePhotoClick} onContextMenu={onContextMenu} focused={photo.id === focusedPhotoId} viewMode={viewMode} visible={visible} decision={decision} cameraIdentity={cameraIdentity} eventLabel={eventLabelForPhoto(photo)} onPhotoDecisionChange={onPhotoDecisionChange} style={{ position: "absolute", left: position.left, top: position.top, width: dimensions.width, height: dimensions.height }} />);
         }
     };
 
     if (groupingEnabled) {
         (renderWindow.entries || []).forEach(entry => {
             if (entry.type === "group") {
-                items.push(
-                    <div
-                        key={entry.key}
-                        className={`photo-browser-group-section-header${entry.collapsed ? " is-collapsed" : ""}`}
-                        style={{ top: entry.top, height: entry.height }}
-                        onClick={() => toggleGroup(entry.groupKey)}
-                        onKeyDown={event => activateDecisionControl(
-                            event,
-                            () => toggleGroup(entry.groupKey)
-                        )}
-                        role="button"
-                        tabIndex={0}
-                        aria-expanded={!entry.collapsed}
-                        aria-label={`${entry.collapsed ? "Expand" : "Collapse"} ${entry.label} group`}
-                    >
-                        <span className="photo-browser-group-section-title">
-                            <span className="photo-browser-group-chevron" aria-hidden="true">
-                                {entry.collapsed ? "▸" : "▾"}
-                            </span>
-                            <strong>{entry.label}</strong>
-                        </span>
-                        <span className="photo-browser-group-section-count">
-                            {entry.count} photo{entry.count === 1 ? "" : "s"}
-                        </span>
-                    </div>
-                );
+                const actions = renderGroupActions?.(entry);
+                const toggleProps = {
+                    onClick: () => toggleGroup(entry.groupKey),
+                    onKeyDown: event => activateDecisionControl(event, () => toggleGroup(entry.groupKey)),
+                    role: "button",
+                    tabIndex: 0,
+                    "aria-expanded": !entry.collapsed,
+                    "aria-label": `${entry.collapsed ? "Expand" : "Collapse"} ${entry.label} group`
+                };
+                const title = <>
+                    <span className="photo-browser-group-section-title">
+                        <span className="photo-browser-group-chevron" aria-hidden="true">{entry.collapsed ? "▸" : "▾"}</span>
+                        <strong>{entry.label}</strong>
+                    </span>
+                    <span className="photo-browser-group-section-count">{entry.count} photo{entry.count === 1 ? "" : "s"}</span>
+                </>;
+                items.push(<div key={entry.key} className={`photo-browser-group-section-header${entry.collapsed ? " is-collapsed" : ""}`}
+                    style={{top: entry.top, height: entry.height}} {...(!actions && toggleProps)}>
+                    {actions ? <div className="arrange-group-toggle" {...toggleProps}>{title}</div> : title}
+                    {actions}
+                </div>);
                 return;
             }
             pushPhotoItem(
@@ -929,6 +937,7 @@ function ThumbnailGrid({
             >
                 <button
                     type="button"
+                    disabled={!onSortChange}
                     className={`photo-list-header-name${sort.field === "name" ? " is-active" : ""}`}
                     ref={listNameHeaderRef}
                     style={{
@@ -972,6 +981,7 @@ function ThumbnailGrid({
                         ].map(([field, label, className]) => (
                             <button
                                 key={field}
+                                disabled={!onSortChange}
                                 type="button"
                                 className={`${className}${sort.field === field ? " is-active" : ""}`}
                                 onClick={() => onSortChange?.(field)}
@@ -988,11 +998,11 @@ function ThumbnailGrid({
                 <div className="photo-list-header-review-zone">
                     {[
                         ["rating", "Rating", "photo-list-header-rating"],
-                        ["camera", "Camera", "photo-list-header-camera"],
-                        ["event", "Event", "photo-list-header-event"]
+                        ["camera", "Camera", "photo-list-header-camera"]
                     ].map(([field, label, className]) => (
                         <button
                             key={field}
+                                disabled={!onSortChange}
                             type="button"
                             className={`${className}${sort.field === field ? " is-active" : ""}`}
                             onClick={() => onSortChange?.(field)}
@@ -1018,6 +1028,10 @@ function ThumbnailGrid({
                 if (target) { event.preventDefault(); onPhotoPreview?.(target); }
             }}
             className="photo-browser-viewport" data-photo-browser-viewport="true" style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", overflowX: "hidden", background: "#20242a" }}>
+            <div className="photo-review-key-catcher">
+                <textarea data-photo-review-keys="true" tabIndex={-1} aria-label="Photo grid keyboard controls"
+                    defaultValue="" onKeyDown={relayPhotoReviewKey} onInput={photoReviewInput} />
+            </div>
             {!photos.length ? <div style={{ minHeight: 100, display: "flex", justifyContent: "center", alignItems: "center", color: "#999" }}>No photos loaded.</div> : <div style={{ position: "relative", height: renderWindow.totalHeight, minHeight: "100%", minWidth: "100%" }}>{items}</div>}
         </div>
         {viewMode === "list" && (

@@ -40,6 +40,14 @@ function PhotoImage({
     );
     const requestRef = useRef(0);
     const invariantRef = useRef(null);
+    const pendingImage = pendingSource?.cacheKey === cacheKey ? pendingSource : null;
+    const pendingImageSource = pendingImage?.source;
+
+    useLayoutEffect(() => {
+        if (role === "browser" && pendingImage?.saved) {
+            PhotoBrowserPerformance.recordSavedThumbnailDisplay(photo.id, "committed");
+        }
+    }, [cacheKey, pendingImage, photo.id, role]);
 
     useEffect(() => {
         PhotoBrowserPerformance.photoImageMounted(role);
@@ -94,26 +102,37 @@ function PhotoImage({
             profile
         });
         const request = cached
-            ? Promise.resolve(cached)
+            ? Promise.resolve({ source: cached })
             : new Promise(resolve => {
                 const requestSource = async () => {
                     if (!active) return;
+                    if (profile === "thumbnail") {
+                        const saved = await ThumbnailService.loadSavedThumbnail(photo, workspaceGeneration);
+                        if (!active) return;
+                        if (saved) {
+                            if (role === "browser") {
+                                PhotoBrowserPerformance.recordSavedThumbnailDisplay(photo.id, "sourceReady");
+                            }
+                            resolve({ source: saved, saved: true });
+                            return;
+                        }
+                    }
                     if (profile === "thumbnail" && !displayedSource) {
-                        const source = await ThumbnailService.getSource(photo, { profile: "draft", priority: 1, workspaceGeneration });
+                        const source = await ThumbnailService.getSource(photo, { profile: "draft", priority, workspaceGeneration });
                         if (!active) return;
                         if (source) setPendingSource({ source, cacheKey, draft: true });
                     }
                     // Let every visible embedded draft appear before expensive refinements.
                     ThumbnailService.getSource(photo, { profile,
-                        priority: profile === "thumbnail" ? Math.max(2, priority || 2) : priority,
-                        workspaceGeneration }).then(resolve);
+                        priority,
+                        workspaceGeneration }).then(source => resolve({ source }));
                 };
-                if (requestDelay) requestTimer = setTimeout(requestSource, requestDelay);
+                if (requestDelay && (role !== "design-draft" || displayedSource)) requestTimer = setTimeout(requestSource, requestDelay);
                 else requestSource();
             });
 
         if (!displayedSource) setStatus("loading");
-        request.then(source => {
+        request.then(({ source, saved }) => {
             if (!active || requestId !== requestRef.current) return;
             if (
                 !ThumbnailService.isWorkspaceGenerationCurrent(
@@ -139,7 +158,7 @@ function PhotoImage({
                 invariantRef.current = null;
                 return;
             }
-            setPendingSource({ source, cacheKey });
+            setPendingSource({ source, cacheKey, saved });
         });
 
         return () => {
@@ -161,6 +180,9 @@ function PhotoImage({
     const handlePendingLoad = event => {
         const source = pendingSource?.source;
         if (!source || pendingSource.cacheKey !== cacheKey) return;
+        if (role === "browser" && pendingSource.saved) {
+            PhotoBrowserPerformance.recordSavedThumbnailDisplay(photo.id, "loaded");
+        }
         setDisplayedSource(source);
         setPendingSource(null);
         setStatus("loaded");
@@ -183,21 +205,6 @@ function PhotoImage({
         onImageError?.(event);
     };
 
-    // Fire onImageLoad once when displayedSource is first set from cache (i.e. no pending
-    // decode was in flight). When a pending image is decoded, handlePendingLoad fires
-    // onImageLoad directly. The displayed <img> tag has no onLoad to prevent double-firing.
-    const prevDisplayedSourceRef = React.useRef(null);
-    useEffect(() => {
-        if (displayedSource && displayedSource !== prevDisplayedSourceRef.current) {
-            prevDisplayedSourceRef.current = displayedSource;
-            // Only call onImageLoad here if the source came from cache (no pending swap).
-            // If a pending swap just completed, handlePendingLoad already called it.
-            if (!pendingSource) {
-                onImageLoad?.();
-            }
-        }
-    }, [displayedSource, pendingSource, onImageLoad]);
-
     return (
         <div
             className="photo-image-container"
@@ -210,23 +217,29 @@ function PhotoImage({
                 overflow: "hidden"
             }}
         >
-            {[...new Set([displayedSource, pendingSource?.cacheKey === cacheKey && pendingSource.source].filter(Boolean))].map(source => (
-                <img
-                    key={source}
-                    src={source}
-                    alt={source === displayedSource ? alt : ""}
-                    draggable={false}
-                    onLoad={source === displayedSource ? undefined : handlePendingLoad}
-                    onError={source === displayedSource ? undefined : handlePendingError}
-                    style={source === displayedSource ? style : Object.assign({}, style, {
-                        position: "absolute",
-                        inset: 0,
-                        opacity: 0,
-                        pointerEvents: "none"
-                    })}
-                />
-            ))}
-            {!displayedSource && status !== "loaded" && (
+            {[...new Set([displayedSource, pendingImageSource].filter(Boolean))].map(source => {
+                const displayed = source === displayedSource;
+                // The initial image can paint immediately. Preload a replacement
+                // in place while the previous image stays on screen.
+                const visible = displayed || !displayedSource;
+                return (
+                    <img
+                        key={source}
+                        src={source}
+                        alt={visible ? alt : ""}
+                        draggable={false}
+                        onLoad={displayed ? onImageLoad : handlePendingLoad}
+                        onError={displayed ? undefined : handlePendingError}
+                        style={visible ? style : Object.assign({}, style, {
+                            position: "absolute",
+                            inset: 0,
+                            opacity: 0,
+                            pointerEvents: "none"
+                        })}
+                    />
+                );
+            })}
+            {!displayedSource && !pendingImageSource && status !== "loaded" && (
                 <div
                     className="photo-image-placeholder-overlay"
                     style={{

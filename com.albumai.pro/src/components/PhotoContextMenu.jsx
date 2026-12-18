@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import EventNameEditor from "./EventNameEditor";
 import { CullingStatus } from "../services/PhotoCullingService";
@@ -9,6 +9,16 @@ export function contextReviewState(photos, decisionForPhoto) {
         favorite: values.every(value => value.favorite === true),
         rejected: values.every(value => value.culling === CullingStatus.REJECT),
         rating: values.every(value => value.rating === values[0]?.rating) ? values[0]?.rating || 0 : null
+    };
+}
+
+export function photoContextPosition(event) {
+    const bounds = document.body.getBoundingClientRect();
+    const maxHeight = Math.min(300, Math.max(60, bounds.height - 20));
+    return {
+        x: Math.max(bounds.left + 10, Math.min(event.clientX || 120, bounds.right - 246)),
+        y: Math.max(bounds.top + 10, Math.min(event.clientY || 120, bounds.bottom - maxHeight - 10)),
+        maxHeight
     };
 }
 
@@ -42,36 +52,82 @@ export const ContextMenuRow = React.forwardRef(function ContextMenuRow({children
         }}>{children}</div>;
 });
 
-export default function PhotoContextMenu({ menu, menuRef, events, controls = [], ready, decisionForPhoto, onClose, onMove, onNew, onDecision, onEditingChange }) {
+export default function PhotoContextMenu({ menu, menuRef, events = [], controls = [], photoActions = [], tallMenu = false, ready, decisionForPhoto, onClose, onMove, onNew, onDecision, onEditingChange }) {
     const [creating, setCreating] = useState(false);
     const [flyout, setFlyout] = useState(null);
     const [hoverRating, setHoverRating] = useState(null);
+    const [eventPage, setEventPage] = useState(0);
     const moveButton = useRef(null);
+    const eventPageSize = tallMenu ? Math.max(1, Math.min(12,
+        Math.floor((document.body.getBoundingClientRect().height - 120) / 25))) : Math.max(1, events.length);
+    const firstEvent = eventPage * eventPageSize;
+    const lastEvent = firstEvent + eventPageSize;
+
+    useLayoutEffect(() => {
+        if (!tallMenu) return;
+        const bounds = document.body.getBoundingClientRect();
+        const fit = (node, preferredTop) => {
+            if (!node) return;
+            const height = node.getBoundingClientRect().height;
+            node.style.top = `${Math.max(bounds.top + 6, Math.min(preferredTop, bounds.bottom - height - 6))}px`;
+        };
+        fit(menuRef.current, menu.y);
+    }, [tallMenu, menu, menuRef, flyout, eventPage, creating]);
+
     const review = contextReviewState(menu.photos, decisionForPhoto);
     const allCollages = menu.photos.length > 0 && menu.photos.every(photo => decisionForPhoto(photo).collage === true);
     const open = (event, id, count) => {
         if (!ready) return;
         setFlyout({id, position:eventFlyoutPosition(event.currentTarget.getBoundingClientRect(), document.body.getBoundingClientRect(), count)});
     };
-    const openEvents = event => open(event, "events", events.length);
+    const openEvents = event => {
+        if (flyout?.id === "events") return;
+        setEventPage(0);
+        open(event, "events", Math.min(events.length, eventPageSize));
+    };
     const active = controls.find(control => control.id === flyout?.id);
     const act = changes => { onDecision(changes); onClose(); };
-    const panelClass = "library-toolbar-menu photo-context-menu";
+    const panelClass = `library-toolbar-menu photo-context-menu${tallMenu ? " photo-context-menu--tall" : ""}`;
+    const eventRows = <>
+        {events.slice(firstEvent, lastEvent).map(item => <ContextMenuRow key={item.chapterId} disabled={!ready}
+            onClick={() => { onMove(item.chapterId); onClose(); }}><span className="library-toolbar-option-label">{item.name}</span></ContextMenuRow>)}
+        {eventPage > 0 && <ContextMenuRow onClick={() => setEventPage(page => page - 1)}>Previous events</ContextMenuRow>}
+        {lastEvent < events.length &&
+            <ContextMenuRow onClick={() => setEventPage(page => page + 1)}>More events ›</ContextMenuRow>}
+        {creating ? <EventNameEditor inline compact creating onEditingChange={onEditingChange}
+            onCancel={() => setCreating(false)} onSave={async name => { await onNew(name); onClose(); }} />
+            : <ContextMenuRow disabled={!ready} onClick={() => setCreating(true)}>+ New event</ContextMenuRow>}
+    </>;
     return createPortal(<div className="photo-context-backdrop" onClick={onClose}
-        onMouseMove={event => { if (event.target === event.currentTarget) setFlyout(null); }}
+        onKeyDown={event => {
+            if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                onClose();
+            }
+        }}
+        onMouseMove={event => { if (!tallMenu && event.target === event.currentTarget) setFlyout(null); }}
         onContextMenu={event => { event.preventDefault(); onClose(); }}>
         <div ref={menuRef} tabIndex={1} role="menu" aria-label={menu.kind === "background" ? "Library options" : "Photo actions"} className={panelClass}
             onClick={event => event.stopPropagation()}
-            style={{position:"absolute", top:menu.y, left:menu.x, width:220, maxHeight:menu.maxHeight, overflowY:"auto"}}>
-            {menu.kind === "background" ? controls.map(control => <ContextMenuRow key={control.id} disabled={!ready}
+            style={{position:"absolute", top:menu.y, left:menu.x, width:220, ...(tallMenu ? {} : {maxHeight:menu.maxHeight, overflowY:"auto"})}}>
+            {tallMenu && flyout?.id === "events" ? <>
+                <ContextMenuRow onClick={() => {setFlyout(null); setCreating(false);}}>‹ Photo actions</ContextMenuRow>
+                {eventRows}
+            </> : menu.kind === "background" ? controls.map(control => <ContextMenuRow key={control.id} disabled={!ready}
                 aria-haspopup="menu" aria-expanded={flyout?.id === control.id}
                 onMouseEnter={event => open(event, control.id, control.options.length)}
                 onFocus={event => open(event, control.id, control.options.length)}
                 onClick={event => open(event, control.id, control.options.length)}>{control.label}<span className="photo-context-arrow">›</span></ContextMenuRow>) : <>
+                {onMove && <>
                 <ContextMenuRow ref={moveButton} aria-haspopup="menu" aria-expanded={flyout?.id === "events"} disabled={!ready}
-                    onMouseEnter={openEvents} onFocus={openEvents} onClick={openEvents}
-                    onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); openEvents(event); } }}><span className="photo-context-symbol"><ContextActionIcon kind="move" /></span>Move to<span className="photo-context-arrow">›</span></ContextMenuRow>
+                    onMouseEnter={tallMenu ? undefined : openEvents} onFocus={tallMenu ? undefined : openEvents} onClick={openEvents}
+                    onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); openEvents(event); } }}><span className="photo-context-symbol"><ContextActionIcon kind="move" /></span>Move to event<span className="photo-context-arrow">›</span></ContextMenuRow>
                 <div className="photo-context-separator" role="separator" />
+                </>}
+                {photoActions.map(({label, disabled, run}) => <ContextMenuRow key={label} disabled={!ready || disabled}
+                    onMouseEnter={() => setFlyout(null)} onClick={() => {onClose(); run();}}>{label}</ContextMenuRow>)}
+                {photoActions.length > 0 && <div className="photo-context-separator" role="separator" />}
                 <div className="photo-context-review" onMouseEnter={() => setFlyout(null)}>
                     <div className="photo-context-rating" role="group" aria-label="Rating" onMouseLeave={() => setHoverRating(null)}>
                         {[1, 2, 3, 4, 5].map(rating => <div key={rating} role="button" tabIndex={ready ? 0 : -1}
@@ -97,19 +153,16 @@ export default function PhotoContextMenu({ menu, menuRef, events, controls = [],
                 </div>
             </>}
         </div>
-        {flyout && <div className={`${panelClass} photo-context-flyout`} role="menu" aria-label={active ? `${active.label} options` : "Move to event"}
+        {flyout && !tallMenu && <div className={`${panelClass} photo-context-flyout`} role="menu" aria-label={active ? `${active.label} options` : "Move to event"}
             onClick={event => event.stopPropagation()}
             onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); moveButton.current?.focus(); setFlyout(null); } }}
-            style={{position:"absolute", ...flyout.position, ...(creating ? {maxHeight:Math.max(80, Math.min(300, document.body.getBoundingClientRect().bottom-flyout.position.top-10))} : {}), overflowY:"auto"}}>
+            style={{position: "absolute", ...flyout.position, ...(creating ? {maxHeight: Math.max(80, Math.min(300,
+                document.body.getBoundingClientRect().bottom - flyout.position.top - 10))} : {}), overflowY: "auto"}}>
             {active ? active.options.map(option => <ContextMenuRow key={option.value} role="menuitemradio" aria-checked={active.value === option.value}
                 onClick={() => { active.onChange(option.value); onClose(); }}>
                 <span className="library-toolbar-option-check" aria-hidden="true">{active.value === option.value ? "✓" : ""}</span><span className="library-toolbar-option-label">{option.label}</span>
             </ContextMenuRow>) : <>
-                {events.map(item => <ContextMenuRow key={item.chapterId} disabled={!ready}
-                    onClick={() => { onMove(item.chapterId); onClose(); }}><span className="library-toolbar-option-label">{item.name}</span></ContextMenuRow>)}
-                {creating ? <EventNameEditor inline compact creating onEditingChange={onEditingChange}
-                    onCancel={() => setCreating(false)} onSave={async name => { await onNew(name); onClose(); }} />
-                    : <ContextMenuRow disabled={!ready} onClick={() => setCreating(true)}>+ New event</ContextMenuRow>}
+                {eventRows}
             </>}
         </div>}
     </div>, document.body);

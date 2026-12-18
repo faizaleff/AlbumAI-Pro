@@ -17,7 +17,7 @@ export function photoEventCaptureTime(photo) {
 export function suggestedEventName(categories, index) {
     const names = {"Individual Portraits":"Portraits", "Couple Portraits":"Couple Portraits", "Family & Guests":"Family & Guests", "Getting Ready":"Getting Ready", "Ceremony":"Ceremony", "Details":"Details"};
     const dominant = Object.entries(categories).sort((a,b) => b[1]-a[1])[0]?.[0];
-    return `${index + 1}. ${names[dominant] || "Photos"}`;
+    return `${index + 1}. ${names[dominant] || dominant || "Photos"}`;
 }
 
 // Event occurrences are contiguous in capture order. Photo categories describe
@@ -125,7 +125,7 @@ export function proposePhotoEvents(photos, evidence) {
 // Apply only explicitly approved groups. Untouched photos, custom names, event
 // order and original memberships remain intact. The caller saves once through
 // the existing event persistence/Undo transaction.
-export function applyPhotoEventProposals(current, photos, proposal, approvedIds) {
+export function applyPhotoEventProposals(current, photos, proposal, approvedIds, destinations = {}) {
     const keys = new Set(photos.map(photoDecisionKey));
     if (keys.size !== proposal.sourcePhotoKeys.length ||
         proposal.sourcePhotoKeys.some(key => !keys.has(key)) ||
@@ -147,12 +147,25 @@ export function applyPhotoEventProposals(current, photos, proposal, approvedIds)
         });
     });
     const previous = normalizePhotoEventChapters(current, photos);
-    if (previous.items.length + groups.length > 200) throw new Error("Too many events. Apply fewer suggestions or merge existing events first.");
+    const appendEvents = !previous.weddingPreset;
+    if (appendEvents && previous.items.length + groups.length > 200) {
+        throw new Error("Too many events. Apply fewer suggestions or merge existing events first.");
+    }
     let next = 1 + Math.max(0, ...previous.items.map(item => Number(item.chapterId.slice(8))));
     const items = previous.items.map(item => ({...item,
         photoKeys:item.photoKeys.filter(key => !moving.has(key))}));
-    groups.forEach(group => items.push({chapterId:`chapter-${next++}`, name:group.label, description:group.description, photoKeys:[...group.photoKeys]}));
-    return normalizePhotoEventChapters({items}, photos);
+    if (appendEvents) {
+        groups.forEach(group => items.push({chapterId:`chapter-${next++}`, name:group.label,
+            description:group.description, photoKeys:[...group.photoKeys]}));
+    } else {
+        const byId = new Map(items.filter(item => item.name !== "Unassigned").map(item => [item.chapterId, item]));
+        for (const group of groups) {
+            const destination = byId.get(destinations[group.id]);
+            if (!destination) throw new Error("Choose an existing event for each selected suggestion.");
+            destination.photoKeys.push(...group.photoKeys);
+        }
+    }
+    return normalizePhotoEventChapters({...current, items}, photos);
 }
 
 export async function analyzePhotoEvents(photos, provider, {isCurrent = () => true, onProgress = () => {}} = {}) {

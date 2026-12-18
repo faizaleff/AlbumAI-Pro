@@ -63,6 +63,50 @@ function makeAutoSaveService() {
 export async function runAlb083Tests() {
     console.info("Starting ALB-083 Album Sheet Output Naming tests...");
     {
+        const files = new Map();
+        const folder = {
+            createFile: async name => ({write: async value => files.set(name, value)}),
+            getEntry: async name => ({read: async () => { if (!files.has(name)) throw new Error("Missing"); return files.get(name); }})
+        };
+        const createStore = () => {
+            const store = new PsdPreviewStore({getPixels: () => {throw new Error("Restore must not open Photoshop");}});
+            store.disk = true; store.cacheFolder = async () => folder;
+            return store;
+        };
+        const template = {id: "t", fileName: "brush.psd"};
+        const sheet = {id: "s", slots: [{slotId: 1, photoId: "p"}]};
+        const value = {status: "ready", src: "data:image/jpeg;base64,SAVED", aspect: 2,
+            regions: [{id: 1, x: 0, y: 0, width: 1, height: 1, coverSrc: "data:image/png;base64,MASK", flipX: true}]};
+        const first = createStore();
+        const templateKey = first.key("project", null, template);
+        const sheetKey = first.key("project", sheet, template);
+        first.set(templateKey, {...value, template: true}); first.set(sheetKey, value); await first.writes;
+        const reopened = createStore();
+        await reopened.restore(templateKey); await reopened.restore(sheetKey);
+        check(reopened.get(templateKey).regions[0].coverSrc === value.regions[0].coverSrc, "Brush mask survives disk cache restoration");
+        check(reopened.get(sheetKey).src === value.src && reopened.get(sheetKey).regions[0].flipX, "Applied spread pixels and orientation restore without Photoshop");
+        const changed = {...sheet, slots: [{slotId: 1, photoId: "new"}]};
+        const next = createStore(); await next.restore(next.key("project", changed, template));
+        check(next.resolve("project", changed, template).dirty, "Changed assignments retain the last saved preview as stale, not exact");
+        next.versions.set(JSON.stringify(["project", "brush.psd"]), "changed-file");
+        await next.restore(next.key("project", null, template));
+        check(!next.get(next.key("project", null, template)), "Modified source template cannot reuse old slot geometry");
+        const oldBytes = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 1];
+        const legacyValue = {...value, regions: [{...value.regions[0], coverSrc: "data:image/png;base64," + oldBytes.join(",")}]};
+        files.set(first.cacheName(templateKey), JSON.stringify({version: 2, key: templateKey, value: legacyValue}));
+        const repaired = createStore(); await repaired.restore(templateKey); await repaired.writes;
+        const expectedMask = "data:image/png;base64," + Buffer.from(oldBytes).toString("base64");
+        check(repaired.get(templateKey).regions[0].coverSrc === expectedMask, "Production decimal-byte mask cache is repaired without Photoshop");
+        check(JSON.parse(files.get(first.cacheName(templateKey))).value.regions[0].coverSrc === expectedMask,
+            "Repaired mask is persisted so subsequent reloads need no migration");
+        files.set(first.cacheName(templateKey), "broken json");
+        const broken = createStore(); await broken.restore(templateKey);
+        check(!broken.get(templateKey), "Corrupt cache is a recoverable preview miss");
+        files.set(first.cacheName(templateKey), JSON.stringify({version: 2, key: "other", value}));
+        await broken.restore(templateKey);
+        check(!broken.get(templateKey), "Cache hash collision never loads another template");
+    }
+    {
         const store = new PsdPreviewStore({getPixels: async () => ({imageData: {width: 100, height: 100, dispose() {}},
             sourceBounds: {left: 0, top: 0, right: 100, bottom: 100}}), encodeImageData: async () => "JPEG"},
             async callback => callback(), {batchPlay: async () => [{smartObjectMore: {transform: [100, 0, 0, 0, 0, 100, 100, 100]}}]});
@@ -142,6 +186,10 @@ export async function runAlb083Tests() {
         await service.preserveSlotShape({id: 7});
         check(!commands.some(c => c._obj === "make"), "Existing painted masks are retained instead of replaced by rectangles");
         service.batchPlay.command = async () => ({smartObjectMore: {transform: [100, 200, -50, 200, -50, 0, 100, 0]}});
+        commands.length=0;
+        service.batchPlay.command=async c=>{commands.push(c);return {smartObjectMore:{transform:[100,200,-50,200,-50,0,100,0]}};};
+        await service.resetContentTransform(7,{alreadyInModal:true});
+        check(commands[0]._target[0]._id===7 && commands[1]._target[0]._value==='RGB' && commands[2]._obj==='placedLayerResetTransforms', 'Reset targets photo contents, after masks have been unlinked');
         const bounds = await service.contentBounds(7);
         check(bounds.width === 150 && bounds.height === 200 && bounds.left === -50, "Fitting uses full transformed content, independent of mask and flip");
         const mask = {sourceBounds: {left: 0, top: 0, right: 3, bottom: 1}, imageData: {width: 3, height: 1, components: 1}};
@@ -619,7 +667,7 @@ export async function runAlb083Tests() {
     {
         const bounds = (left, top, width, height) => ({left, top, right: left + width, bottom: top + height,
             width, height, centerX: left + width / 2, centerY: top + height / 2});
-        for (const focus of ["top", "bottom", "left", "right", "center", "manual"]) {
+        for (const focus of ["top", "bottom", "left", "right", "center", "manual", "zoom-out"]) {
             for (const portrait of [true, false]) {
                 const slotBounds = bounds(10, 20, portrait ? 200 : 100, portrait ? 100 : 200);
                 const template = {id: "crop-template", document: {id: 42}, smartObjects: [
@@ -627,20 +675,27 @@ export async function runAlb083Tests() {
                 const photos = [{id: "crop-photo", name: "Photo.jpg", file: {nativePath: "/fixture/photo.jpg"}, width: 100, height: 200}];
                 const project = {metadata: {id: "crop-project"}};
                 const placement = new PhotoPlacementEngine().plan({project, template, photos,
-                    options: {slotAssignments: [{slotId: 17, photoId: "crop-photo", cropFocus: focus === "manual" ? "center" : focus,
-                        ...(focus === "manual" ? {position: {x: 3, y: -3, zoom: 1.5}} : {})}]}});
+                    options: {slotAssignments: [{slotId: 17, photoId: "crop-photo", cropFocus:
+                        focus === "manual" ? "center" : focus === "zoom-out" ? "right" : focus,
+                        ...(focus === "manual" ? {position: {x: 3, y: -3, zoom: 1.5}} : {}),
+                        ...(focus === "zoom-out" ? {position: {x: 0, y: 0, zoom: .25}} : {})}]}});
                 const plan = new PlacementExecutionPlanBuilder().build({placementResult: placement, project, template, photos});
                 const request = new ReplacementRequest({executionPlan: plan});
                 const step = request.steps[0];
                 if (focus === "manual") assert.deepStrictEqual(step.position, {x: 3, y: -3, zoom: 1.5});
-                check(step.cropFocus === (focus === "manual" ? "center" : focus), "Saved crop focus survives planner, execution plan and replacement request");
+                check(step.cropFocus === (focus === "manual" ? "center" : focus === "zoom-out" ? "right" : focus),
+                    "Saved crop focus survives planner, execution plan and replacement request");
                 check(step.slotBounds?.top === 20 && Object.isFrozen(step.slotBounds), "Replacement retains immutable canonical slot bounds");
                 const layer = {id: 17, bounds: bounds(0, 0, portrait ? 100 : 200, portrait ? 200 : 100)};
                 const document = {id: 42};
-                let clips = 0;
+                let clips = 0, reset=false;
+                const natural=bounds(0,0,portrait?100:200,portrait?200:100);
+                layer.bounds=bounds(0,0,natural.width*.25,natural.height*2);
+
                 const executor = new ReplacementStepExecutor({
                     documentManager: {activeId: 42},
                     smartObjectService: {replaceContentsWithFileEntry: async () => true,
+                        resetContentTransform: async id=>{assert.equal(id,17);reset=true;layer.bounds={...natural};},
                         clipToBounds: async ({bounds: clipped}) => { clips++; assert.deepStrictEqual(clipped, slotBounds); }},
                     layerBoundsService: {get: target => target.bounds},
                     layerTransformService: {transform: async ({scaleX, scaleY, offsetX = 0, offsetY = 0}) => {
@@ -660,6 +715,14 @@ export async function runAlb083Tests() {
                 } finally { core.executeAsModal = originalModal; }
                 check(result.status === "SUCCESS" && clips === 1, "Crop execution completes and preserves the slot mask");
                 const b = layer.bounds;
+                check(reset && Math.abs(b.width/b.height-natural.width/natural.height)<1e-9, "Slot resize distortion is removed before uniform photo fitting");
+                if (focus === "zoom-out") {
+                    check(step.position.zoom === .25 && b.centerX === slotBounds.centerX && b.centerY === slotBounds.centerY &&
+                        (portrait ? b.height === slotBounds.height && b.width < slotBounds.width
+                            : b.width === slotBounds.width && b.height < slotBounds.height),
+                        "Sub-100% photo zoom persists through the replacement request and reaches a centered Photoshop fit");
+                    continue;
+                }
                 check(b.left <= slotBounds.left && b.top <= slotBounds.top && b.right >= slotBounds.right && b.bottom >= slotBounds.bottom,
                     "Fill crop covers the complete slot without a gap");
                 if (focus === "manual") {

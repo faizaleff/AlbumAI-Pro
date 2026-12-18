@@ -1,3 +1,4 @@
+import { matchingTemplateFiles } from "./TemplateFolders";
 import {
     TemplateRegistryValidationReason,
     TemplateRegistryValidationState,
@@ -84,7 +85,7 @@ export default class TemplateRegistryPreflightService {
                 nativePath = null;
             }
 
-            psdEntries.push(Object.freeze({ name, nativePath }));
+            psdEntries.push(Object.freeze({ name, nativePath, reference: entry.relativeReference }));
         });
 
         return Object.freeze({
@@ -98,19 +99,8 @@ export default class TemplateRegistryPreflightService {
         const fileReference = this.string(descriptor?.fileReference);
         const fileName = this.string(descriptor?.fileName || descriptor?.name);
 
-        // Existing resolution checks nativePath against fileReference first.
-        // Preserve that stronger, case-sensitive identity when it yields a
-        // unique candidate; only then use the existing filename fallback.
-        const referenceMatches = fileReference
-            ? inspection.psdEntries.filter(entry => entry.nativePath === fileReference)
-            : [];
         const fallbackNames = new Set([fileReference, fileName].filter(Boolean));
-        const nameMatches = inspection.psdEntries.filter(entry =>
-            fallbackNames.has(entry.name)
-        );
-        const matches = referenceMatches.length
-            ? referenceMatches
-            : nameMatches;
+        const matches = matchingTemplateFiles(inspection.psdEntries, descriptor);
         const inaccessibleMatch = [...fallbackNames].some(name =>
             inspection.inaccessibleNames.has(name)
         );

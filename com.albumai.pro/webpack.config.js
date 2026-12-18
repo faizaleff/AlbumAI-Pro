@@ -19,7 +19,8 @@ module.exports = (_env, argv = {}) => {
     externals: {
         uxp: 'commonjs2 uxp',
         photoshop: 'commonjs2 photoshop',
-        os: 'commonjs2 os'
+        os: 'commonjs2 os',
+        fs: 'commonjs2 fs'
     },
     resolve: {
         extensions: [".js", ".jsx"],
@@ -108,8 +109,21 @@ module.exports = (_env, argv = {}) => {
         // unbounded runtime growth.
         // Includes brush-alpha capture and bounded draft shape covers.
         // Cross-spread drag coordination and confirmation UI: 5 KiB allowance.
-        maxAssetSize: 800 * 1024,
-        maxEntrypointSize: 800 * 1024
+        // Persistent preview/mask cache and metadata invalidation: 4 KiB allowance.
+        // Floating toolbar, guarded hold menus and remove-all UI: 4 KiB allowance.
+        // Direct text sprites, draft editor and normalized placement: 12 KiB allowance.
+        // Type tool, installed font controls, context actions and guarded layer creation: 10 KiB.
+        // Inline caret editor and Character/Paragraph panel: 6 KiB.
+        // Local searchable font picker and collision-aware text controls.
+        // Measured glyph geometry, transform metadata and wrapped caret navigation: 8 KiB.
+        // Thumbnail duplicate destinations and independent draft copies: 4 KiB allowance.
+        // Spread-local slot frames, mask previews and Photoshop layout adapter: 12 KiB.
+        // Contextual slot toolbar and saved-frame reset: 2 KiB.
+        // Ruler subdivisions, directional ruler gestures and unit context menu: 5 KiB.
+        // Preview-only keyboard navigation and isolated editing storyboard: 2 KiB.
+        // Aspect-safe placement, stable thumbnail positions and panel focus: 2 KiB.
+        maxAssetSize: 914 * 1024,
+        maxEntrypointSize: 914 * 1024
     }
     };
 };

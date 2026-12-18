@@ -288,6 +288,24 @@ async function run() {
         assert.deepStrictEqual(state.resumed, [{ id: "history-1", commit: false }]);
     });
 
+    await test("rolls back when native font size cannot match the requested base size", async () => {
+        let sizeWrites = 0;
+        const characterStyle = {get size() {return 100;}, set size(value) {sizeWrites += 1;}};
+        const native = {textItem:{contents:"Title",characterStyle,paragraphStyle:{}}};
+        const { adapter, state } = setup({layers:[layer(7,{photoshopLayer:native})]});
+        const result = await adapter.execute({
+            plan: plan([{layerId:7,role:"TITLE",text:"Title",preset:{fontSize:88}}]),
+            expectedDocumentId:41
+        });
+
+        assert.strictEqual(result.status, TypographyExecutionStatus.FAILED);
+        assert.strictEqual(result.reasonCode, TypographyExecutionReason.VERIFICATION_FAILED);
+        assert.strictEqual(result.failedLayerId, 7);
+        assert.strictEqual(sizeWrites, 2);
+        assert.deepStrictEqual(result.completedLayerIds, []);
+        assert.deepStrictEqual(state.resumed, [{id:"history-1",commit:false}]);
+    });
+
     await test("preserves the original Photoshop rejection when rollback also fails", async () => {
         const { adapter } = setup({ writeFailureAt: 7, rollbackFailure: true });
         const result = await adapter.execute({

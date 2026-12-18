@@ -1,3 +1,4 @@
+import {effectivePhotoSlotIds} from "./SlotLayout";
 import {
     AlbumSheetTemplateState,
     inspectAlbum,
@@ -53,10 +54,12 @@ export function createAlbumBatchRenderRequest({
 
     for (const sheet of sheets) {
         const template = Array.isArray(registry) ? registry.find(candidate => candidate.id === sheet.templateId) : null;
-        const templateSlotCount = (Array.isArray(template?.smartObjects) && template.smartObjects.length > 0)
+        const originalSlotCount = (Array.isArray(template?.smartObjects) && template.smartObjects.length > 0)
             ? template.smartObjects.length
             : (Number.isInteger(template?.slotCount) ? template.slotCount : 0);
-        const assignedSlotsCount = (Array.isArray(sheet.slots) ? sheet.slots.filter(s => s && s.photoId) : []).length;
+        const expectedIds=effectivePhotoSlotIds(template,sheet);
+        const templateSlotCount=template?.smartObjects?.length ? expectedIds.size : Math.max(0,originalSlotCount+(sheet.slotLayout || []).filter(s=>s.added&&!s.deleted&&s.kind!=='layer').length-(sheet.slotLayout || []).filter(s=>s.deleted&&s.kind!=='layer').length);
+        const assignedSlotsCount = new Set((sheet.slots || []).filter(s => s && s.photoId && (!template?.smartObjects?.length || expectedIds.has(String(s.slotId)))).map(s=>String(s.slotId))).size;
 
         if (templateSlotCount > 0 && assignedSlotsCount < templateSlotCount) {
             incompleteSheets.push({
@@ -229,6 +232,9 @@ export function createAlbumSheetRenderRequest({
             return rejected([inspectedAssigned.reasonCode]);
         }
         photoIdsToUse = inspectedAssigned.photoIds;
+    } else if (sheet.typographyAssignments?.length || sheet.slotLayout?.length) {
+        // Explicit text-only spread: never borrow the selected library photos.
+        photoIdsToUse = Object.freeze([]);
     } else {
         const selected = inspectSelectedPhotoIds(selectedPhotoIds);
         if (!selected.valid) {
@@ -245,6 +251,7 @@ export function createAlbumSheetRenderRequest({
             templateId: sheet.templateId,
             label: sheet.label || "",
             slots: Array.isArray(sheet.slots) ? Object.freeze([...sheet.slots]) : Object.freeze([]),
+            slotLayout: sheet.slotLayout || [],
             typographyAssignments: snapshotTypographyAssignments(sheet.typographyAssignments)
         }),
         template: templateSnapshot(resolved, registry),
@@ -350,6 +357,7 @@ function sameSheet(left, right) {
         left?.templateId === right?.templateId &&
         left?.label === right?.label &&
         sameSlots(left?.slots, right?.slots) &&
+        JSON.stringify(left?.slotLayout || []) === JSON.stringify(right?.slotLayout || []) &&
         sameTypographyAssignments(left?.typographyAssignments, right?.typographyAssignments);
 }
 
@@ -360,6 +368,7 @@ function sameSlots(left, right) {
             return slot?.slotId === candidate?.slotId &&
                 slot?.photoId === candidate?.photoId &&
                 slot?.cropFocus === candidate?.cropFocus &&
+                (slot?.fitMode || "fill") === (candidate?.fitMode || "fill") &&
                 JSON.stringify(slot?.position || null) === JSON.stringify(candidate?.position || null);
         });
 }
@@ -368,6 +377,7 @@ function snapshotTypographyAssignments(assignments) {
     if (!Array.isArray(assignments)) return Object.freeze([]);
     return Object.freeze(assignments.map(assignment => Object.freeze({
         ...assignment,
+        ...(assignment.textBox ? {textBox:Object.freeze({...assignment.textBox})} : {}),
         preset: assignment?.preset == null ? null : Object.freeze({
             ...assignment.preset,
             ...(assignment.preset.color

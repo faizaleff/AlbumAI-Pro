@@ -46,7 +46,7 @@ class Node {
     }
 }
 
-function fixture(commit) {
+function fixture(commit, {sequence = false} = {}) {
     const doc = new Node(), host = new Node();
     const body = new Node("body", "", [0, 0, 800, 500]); doc.body = body;
     doc.createElement = tag => new Node(tag);
@@ -59,9 +59,13 @@ function fixture(commit) {
         const handle = row.appendChild(new Node()); handle.setAttribute("data-event-handle", "true");
         return row;
     });
+    const grid = sequence ? root.appendChild(new Node("div", "photo-browser-viewport", [200, 0, 600, 300])) : root;
     const photos = [0, 1, 2, 3].map(id => ({ id: String(id), thumbnail: `blob:${id}` }));
     const media = photos.map(photo => {
-        const node = root.appendChild(new Node()); node.setAttribute("data-pid", photo.id);
+        const index = Number(photo.id);
+        const node = grid.appendChild(sequence ? new Node("div", "photo-grid-item", [220 + index * 105, 30, 95, 100]) : new Node());
+        if (sequence) Object.assign(node.style, {left: `${20 + index * 105}px`, top: "30px", width: "95px", height: "100px"});
+        node.setAttribute("data-pid", photo.id);
         const box = node.appendChild(new Node("div", "photo-thumbnail-media"));
         const img = box.appendChild(new Node("img")); img.setAttribute("src", photo.thumbnail);
         return box;
@@ -70,6 +74,7 @@ function fixture(commit) {
     const pending = new Map(), retained = [], released = [], commits = [], errors = [];
     const selection = new Set(["0", "1", "2", "3"]);
     const dispose = bindLibraryDrag(root, {
+        sequence,
         enabled: () => enabled,
         photos: id => libraryDragPhotos(photos, selection, id),
         retainSource: source => retained.push(source), releaseSource: source => released.push(source),
@@ -110,6 +115,32 @@ export async function checkLibraryDrag() {
     }
     assert.equal(focused, 7, "background hover does not keep refocusing the input");
     unlock(); assert.equal(lockedDocument.listeners.size, 0);
+
+    const sequence = fixture(undefined, {sequence: true});
+    sequence.selection.delete("2"); sequence.selection.delete("3");
+    sequence.root.emit("mousedown", sequence.media[0], 250, 70);
+    sequence.doc.emit("mousemove", sequence.media[3], 615, 70);
+    sequence.advance(80);
+    const ghost = sequence.ghost();
+    assert.equal(ghost.querySelectorAll(".library-drag-card").length, 2);
+    assert.equal(parseFloat(ghost.style.left) + parseFloat(ghost.style.width) / 2, 615);
+    assert.equal(parseFloat(ghost.style.top) + parseFloat(ghost.style.height) / 2, 70);
+    assert.equal(sequence.root.querySelectorAll(".photo-sequence-drop-slot").length, 2);
+    const shifted = sequence.root.querySelectorAll("[data-pid]")[2];
+    assert(parseFloat(shifted.style.left) < 230 && parseFloat(shifted.style.left) > 20, "cards animate between slots");
+    sequence.advance(144);
+    assert.equal(shifted.style.left, "20px");
+    // This point is inside the first visible gap but over a different original card.
+    sequence.doc.emit("mousemove", sequence.media[2], 460, 70);
+    sequence.advance(32);
+    sequence.doc.emit("mouseup", sequence.media[2], 460, 70);
+    await settle();
+    assert.equal(sequence.commits.length, 1);
+    assert.equal(sequence.commits[0].target.mode, "after");
+    assert.equal(sequence.commits[0].target.id, "3", "drop commits the visible gap");
+    assert.equal(shifted.style.left, "230px");
+    assert.equal(sequence.root.querySelectorAll(".photo-sequence-drop-slot").length, 0);
+    sequence.dispose();
 
     // A native drop and mouseup must commit the original selection exactly once.
     const native = fixture();

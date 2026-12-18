@@ -1,3 +1,5 @@
+import {effectivePhotoSlotIds} from "../project/SlotLayout";
+
 /**
  * Print Export Preset & PDF Proofing Engine for AlbumAI Pro
  * Provides lab print profiles, bleed calculations, preflight resolution analysis,
@@ -126,29 +128,36 @@ export function preflightAlbumForPrint({
         const template = templateMap.get(sheet.templateId);
         const templateSlots = template?.smartObjects || [];
         const sheetSlots = Array.isArray(sheet.slots) ? sheet.slots : [];
-        if (!template || !templateSlots.length) blockingIssues.push(`${sheet.label || sheet.id}: template unavailable`);
-        const expectedIds = new Set(templateSlots.map(slot => String(slot.layerId ?? slot.id)));
-        const assignedIds = new Set();
+        const label=`${sheet.label || sheet.id} (spread ${i+1})`;
+        let expectedIds;
+        try { expectedIds=effectivePhotoSlotIds(template,sheet); }
+        catch(error) { blockingIssues.push(`${label}: ${error.message}. Edit or reset the affected slot.`); continue; }
+        if (!template || (!templateSlots.length && !expectedIds.size)) blockingIssues.push(`${label}: template unavailable`);
+        const assignedIds = new Set(), filledIds = new Set();
         for (const slot of sheetSlots) {
-            if (!expectedIds.has(String(slot.slotId)) || assignedIds.has(String(slot.slotId))) {
-                blockingIssues.push(`${sheet.label || sheet.id}: invalid or duplicate slot`);
+            const id=String(slot.slotId), photo=photoMap.get(String(slot.photoId));
+            if (!expectedIds.has(id)) {
+                blockingIssues.push(`${label}: photo ${photo?.name || slot.photoId} refers to an unavailable slot (${id}).`);
+            } else if (assignedIds.has(id)) {
+                blockingIssues.push(`${label}: slot ${id} has more than one photo assignment.`);
             }
-            assignedIds.add(String(slot.slotId));
-            if (!photoMap.has(String(slot.photoId))) blockingIssues.push(`${sheet.label || sheet.id}: rejected or missing photo`);
+            assignedIds.add(id);
+            if (!photo) blockingIssues.push(`${label}: rejected or missing photo (${slot.photoId}).`);
+            if(expectedIds.has(id) && photo)filledIds.add(id);
         }
 
-        const expectedSlotCount = templateSlots.length > 0 ? templateSlots.length : Math.max(1, sheetSlots.length);
+        const expectedSlotCount = expectedIds.size;
         totalSlots += expectedSlotCount;
-        filledSlots += sheetSlots.length;
+        filledSlots += filledIds.size;
 
-        if (sheetSlots.length < expectedSlotCount) {
+        if (filledIds.size < expectedSlotCount) {
             unfilledSlotDetails.push({
                 sheetIndex: i + 1,
                 sheetId: sheet.id,
                 sheetLabel: sheet.label || sheet.id,
-                assignedCount: sheetSlots.length,
+                assignedCount: filledIds.size,
                 totalCount: expectedSlotCount,
-                missingCount: expectedSlotCount - sheetSlots.length
+                missingCount: expectedSlotCount - filledIds.size
             });
         }
 

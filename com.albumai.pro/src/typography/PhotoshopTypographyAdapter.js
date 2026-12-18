@@ -1,4 +1,6 @@
-import { app, constants } from "photoshop";
+import {paragraphNumbers} from "./TextStyleFields";
+import {nativeTextBox,resizedNativeTextShape} from "./TextBoxGeometry";
+import { app, constants, action } from "photoshop";
 
 import DocumentManager from "../core/document/DocumentManager";
 import LayerManager from "../core/layers/LayerManager";
@@ -75,7 +77,8 @@ export default class PhotoshopTypographyAdapter {
         executeModal = ExecuteModal,
         fontCatalog = new PhotoshopFontCatalog(),
         photoshopApp = app,
-        photoshopConstants = constants
+        photoshopConstants = constants,
+        photoshopAction = action
     } = {}) {
 
         this.documentManager = documentManager;
@@ -84,6 +87,7 @@ export default class PhotoshopTypographyAdapter {
         this.fontCatalog = fontCatalog;
         this.photoshopApp = photoshopApp;
         this.photoshopConstants = photoshopConstants;
+        this.photoshopAction = photoshopAction;
 
     }
 
@@ -163,11 +167,18 @@ export default class PhotoshopTypographyAdapter {
         const steps = [];
         const dimensions = this.dimensions(document);
 
-        if (plan.steps.some(step => step.placement) && !dimensions) {
+        if (plan.steps.some(step => step.placement || step.textBox) && !dimensions) {
             throw this.failure(TypographyExecutionReason.PLACEMENT_UNAVAILABLE);
         }
 
         for (const step of plan.steps) {
+            if (step.create === true) {
+                if (!/^albumai-text-[a-z0-9-]+$/.test(step.layerId) || typeof document.createTextLayer !== "function")
+                    throw this.failure(TypographyExecutionReason.PHOTOSHOP_REJECTED, step.layerId);
+                if (step.preset?.fontFamily && !await this.fontCatalog.hasExact(step.preset.fontFamily))
+                    throw this.failure(TypographyExecutionReason.FONT_UNAVAILABLE, step.layerId);
+                steps.push({...step}); continue;
+            }
             const layer = this.layerManager.byId(step.layerId);
 
             if (!layer) {
@@ -189,9 +200,8 @@ export default class PhotoshopTypographyAdapter {
             if (step.placement) {
                 const bounds = this.bounds(layer.photoshopLayer?.bounds ?? layer.bounds);
                 if (typeof layer.photoshopLayer?.translate !== "function" ||
-                    !PLACEMENT_ANCHORS.has(step.placement.anchor) ||
                     !bounds ||
-                    !this.placementTarget(bounds, dimensions, step.placement.anchor)) {
+                    !this.placementTarget(bounds, dimensions, step.placement)) {
                     throw this.failure(
                         TypographyExecutionReason.PLACEMENT_UNAVAILABLE,
                         step.layerId
@@ -260,18 +270,45 @@ export default class PhotoshopTypographyAdapter {
 
     async applyTextStep(step, dimensions, document) {
 
+        if (step.create) {
+            if (step.hidden) return;
+            const name = `AlbumAI Text [${step.layerId}]`;
+            // Each spread render starts from its source template; only reuse our exact managed identity.
+            const existing = Array.from(document.layers || []).find(layer => layer.name === name && layer.textItem);
+            const native = existing || await document.createTextLayer({name, contents:normalizePhotoshopText(step.text),
+                ...(step.preset?.fontFamily ? {fontName:step.preset.fontFamily} : {}), fontSize:step.preset?.fontSize || 48});
+            const top = Array.from(document.layers || [])[0];
+            if (top && top.id !== native.id && native.move && this.photoshopConstants?.ElementPlacement?.PLACEBEFORE)
+                await native.move(top, this.photoshopConstants.ElementPlacement.PLACEBEFORE);
+            step = {...step, layer:{photoshopLayer:native}};
+        }
+        if (step.hidden) { step.layer.photoshopLayer.visible=false; return; }
         const textItem = step.layer.photoshopLayer.textItem;
         const preset = step.preset;
 
         const photoshopText = normalizePhotoshopText(step.text);
-        textItem.contents = photoshopText;
+        // Font/size-only changes must not rewrite the text. Besides retaining
+        // character runs, this avoids unnecessary native layout recalculation
+        // for text layers with an existing Photoshop transform.
+        if (normalizePhotoshopText(textItem.contents) !== photoshopText) textItem.contents = photoshopText;
 
         if (preset) {
+            for (const key of ["fauxBold", "fauxItalic", "tracking", "horizontalScale", "verticalScale", "baselineShift", "ligatures"]) if (preset[key] != null) textItem.characterStyle[key]=preset[key];
+            for (const key of [...paragraphNumbers,"hyphenation"]) if(preset[key]!=null)textItem.paragraphStyle[key]=preset[key];
+            if (preset.leading != null) {
+                textItem.characterStyle.useAutoLeading = preset.leading === 0;
+                if (preset.leading > 0) textItem.characterStyle.leading=preset.leading;
+            }
+            if (preset.underline != null) {
+                const underline=this.photoshopConstants?.Underline;
+                if (!underline) throw this.failure(TypographyExecutionReason.PHOTOSHOP_REJECTED,step.layerId);
+                textItem.characterStyle.underline=preset.underline ? underline.LEFTINVERTICAL : underline.NONE;
+            }
             if (preset.fontFamily) {
                 textItem.characterStyle.font = preset.fontFamily;
             }
             if (preset.fontSize != null) {
-                textItem.characterStyle.size = preset.fontSize;
+                this.setBaseFontSize(textItem, preset.fontSize, step.layerId);
             }
             if (preset.color) {
                 const SolidColor = this.photoshopApp?.SolidColor;
@@ -301,13 +338,15 @@ export default class PhotoshopTypographyAdapter {
             );
         }
 
-        if (step.placement) {
+        if (step.textBox) await this.applyTextBox(step, dimensions, document);
+
+        if (step.placement && !step.textBox) {
             this.activatePlacementLayer(document, step);
             const bounds = this.bounds(step.layer.photoshopLayer.bounds ?? step.layer.bounds);
             const target = bounds && this.placementTarget(
                 bounds,
                 dimensions,
-                step.placement.anchor
+                step.placement
             );
             if (!target) {
                 throw this.failure(
@@ -328,6 +367,68 @@ export default class PhotoshopTypographyAdapter {
                 );
                 throw error;
             }
+        }
+
+        // Photoshop may derive a fresh layer name when text contents change.
+        // Preview capture uses this marker to match rendered glyphs to the
+        // existing draft instead of synthesizing a second copy of the text.
+        if (step.create) step.layer.photoshopLayer.name = `AlbumAI Text [${step.layerId}]`;
+
+    }
+
+    async applyTextBox(step, dimensions, document) {
+        const native=step.layer.photoshopLayer,item=native.textItem;
+        if(!item.isParagraphText)await item.convertToParagraphText();
+        const target=[{_property:"textKey"},{_ref:"layer",_id:native.id},{_ref:"document",_id:document.id}];
+        const get=async()=>{const [r]=await this.photoshopAction.batchPlay([{_obj:"get",_target:target}],{});if(!r?.textKey)throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED,step.layerId);return r.textKey;};
+        const dimensionsWithResolution={...dimensions,resolution:Number(document.resolution)||72};
+        const before=await get(),shape=resizedNativeTextShape(before,step.textBox,dimensionsWithResolution);
+        const [result]=await this.photoshopAction.batchPlay([{_obj:"set",_target:[{_ref:"layer",_id:native.id},{_ref:"document",_id:document.id}],
+            to:{_obj:"textLayer",textShape:[shape,...before.textShape.slice(1)]}}],{});
+        if(result?._obj==="error") {
+            Logger.warn(`[AlbumAI:typography] FRAME_REJECTED layer=${step.layerId} code=${result.result} message=${result.message}`);
+            throw this.failure(TypographyExecutionReason.PHOTOSHOP_REJECTED,step.layerId);
+        }
+        const after=await get(),actual=nativeTextBox(after,dimensionsWithResolution);
+        if(!actual || Math.abs(actual.width-step.textBox.width*dimensions.width)>1 || Math.abs(actual.height-step.textBox.height*dimensions.height)>1)
+            throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED,step.layerId);
+        if(step.placement && Number.isFinite(step.placement.x)) {
+            // Anchor the paragraph frame, not the changing glyph-ink bounds.
+            item.textClickPoint={x:step.placement.x*dimensions.width-actual.left*actual.factor*actual.sx,
+                y:step.placement.y*dimensions.height-actual.top*actual.factor*actual.sy};
+        }
+    }
+
+    setBaseFontSize(textItem, requestedSize, layerId) {
+
+        // Captured/draft sizes are untransformed document pixels. Photoshop
+        // can divide a size assignment by the existing text transform while
+        // its getter still reports the base size. Verify the actual native
+        // result instead of assuming that the setter and getter are symmetric.
+        const target = this.number(requestedSize);
+        const tolerance = Math.max(0.01, target * 0.0001);
+        const matches = value => Number.isFinite(value) && value > 0 && Math.abs(value - target) <= tolerance;
+        if (!Number.isFinite(target) || target <= 0) {
+            throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED, layerId);
+        }
+        if (matches(this.number(textItem.characterStyle.size))) return;
+
+        textItem.characterStyle.size = target;
+        const actual = this.number(textItem.characterStyle.size);
+        if (matches(actual)) return;
+        if (!Number.isFinite(actual) || actual <= 0) {
+            throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED, layerId);
+        }
+
+        // Compensate once using the measured host conversion, retaining the
+        // original transform. Failure to converge rolls back the transaction.
+        const corrected = target * (target / actual);
+        if (!Number.isFinite(corrected) || corrected <= 0) {
+            throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED, layerId);
+        }
+        textItem.characterStyle.size = corrected;
+        if (!matches(this.number(textItem.characterStyle.size))) {
+            throw this.failure(TypographyExecutionReason.VERIFICATION_FAILED, layerId);
         }
 
     }
@@ -380,7 +481,7 @@ export default class PhotoshopTypographyAdapter {
             document.activeLayers = [step.layer.photoshopLayer];
             const activeLayers = Array.from(document.activeLayers || []);
 
-            if (activeLayers.length !== 1 || activeLayers[0]?.id !== step.layerId) {
+            if (activeLayers.length !== 1 || activeLayers[0]?.id !== step.layer.photoshopLayer.id) {
                 throw this.failure(
                     TypographyExecutionReason.TARGET_NOT_FOUND,
                     step.layerId
@@ -396,7 +497,14 @@ export default class PhotoshopTypographyAdapter {
 
     }
 
-    placementTarget(bounds, dimensions, anchor) {
+    placementTarget(bounds, dimensions, placement) {
+        if (placement && typeof placement === "object" &&
+            Object.keys(placement).length === 2 &&
+            Object.keys(placement).every(key => key === "x" || key === "y") &&
+            [placement.x,placement.y].every(n => Number.isFinite(n) && n >= 0 && n <= 1))
+            return {left:placement.x*dimensions.width,top:placement.y*dimensions.height};
+        const anchor = typeof placement === "string" ? placement : placement?.anchor;
+        if (!PLACEMENT_ANCHORS.has(anchor)) return null;
 
         const margin = Math.max(24, Math.round(Math.min(
             dimensions.width,
@@ -428,7 +536,8 @@ export default class PhotoshopTypographyAdapter {
             left: values?.LEFT,
             center: values?.CENTER,
             right: values?.RIGHT,
-            justify: values?.FULLYJUSTIFIED
+            justify: values?.FULLYJUSTIFIED,
+            justifyLeft: values?.LEFTJUSTIFIED, justifyCenter: values?.CENTERJUSTIFIED, justifyRight: values?.RIGHTJUSTIFIED
         };
         const value = mapping[alignment];
 

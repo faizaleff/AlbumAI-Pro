@@ -39,6 +39,7 @@ export default class PhotoPlacementEngine {
             ? placementOptions.slotAssignments.filter(binding => binding?.photoId != null)
             : [];
         const positions = new Map(slotAssignments.map(binding => [String(binding.slotId), binding.position]));
+        const fitModes = new Map(slotAssignments.map(binding => [String(binding.slotId), binding.fitMode]));
         const cropFocusBySlot = new Map(slotAssignments.map(binding => [String(binding.slotId), binding.cropFocus]));
         if (slotAssignments.length) {
             const slotById = new Map(slots.map(slot => [String(slot.layerId), slot]));
@@ -110,7 +111,7 @@ export default class PhotoPlacementEngine {
                     parentGroupId: slot?.parentGroupId ?? null,
                     photoId: assignment.photoId,
                     photoName: photo?.name || "",
-                    fitMode: assignment.fitMode,
+                    fitMode: fitModes.get(String(assignment.slotId)) || assignment.fitMode,
                     cropFocus: cropFocusBySlot.get(String(assignment.slotId)) || "center",
                     position: positions.get(String(assignment.slotId)),
                     score: null,
@@ -190,6 +191,7 @@ export default class PhotoPlacementEngine {
                 parentGroupId: slot.parentGroupId,
                 photoId: match.photo.id,
                 photoName: match.photo.name,
+                ...(fitModes.get(String(slot.layerId)) === "fit" ? {fitMode: "fit"} : {}),
                 cropFocus: cropFocusBySlot.get(String(slot.layerId)) || "center",
                 position: positions.get(String(slot.layerId)),
                 score: match.score,

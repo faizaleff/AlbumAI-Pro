@@ -1,4 +1,4 @@
-import { previewPixelBlob } from "../utils/PreviewPixels";
+import { rgbaPng, previewBase64 } from "../utils/PreviewPixels";
 
 // Imaging may trim a layer or choose a pyramid level. Sample in document
 // coordinates rather than stretching the trimmed alpha across the whole slot.
@@ -18,7 +18,7 @@ export function slotShapeCover(mask, maskBytes, background, backgroundBytes, bou
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
         const dx = bounds.left + (x + .5) * (bounds.right - bounds.left) / width;
         const dy = bounds.top + (y + .5) * (bounds.bottom - bounds.top) / height;
-        const alpha = samplePreviewPixel(mask, maskBytes, dx, dy, 0, alphaChannel);
+        const alpha = mask ? samplePreviewPixel(mask, maskBytes, dx, dy, 0, alphaChannel) : 255;
         if (alpha < 255) shaped = true;
         const offset = (y * width + x) * 4;
         const front = [0, 0, 0]; let frontAlpha = 0;
@@ -61,16 +61,18 @@ export async function captureSlotShape(api, actions, doc, step, cancelled) {
         let alphaChannel = 0;
         if (descriptor?.hasUserMask) {
             mask = await api.getLayerMask({...options, kind: "user"});
-        } else {
+        } else if (step.fitMode !== "fit") {
+            // A fitted replacement's transparent margins belong to the photo,
+            // not to the PSD slot. Only a fixed user mask can clip that slot.
             mask = await api.getPixels({...options, colorSpace: "RGB", componentSize: 8, applyAlpha: false});
             if (mask.imageData.components !== 4) return null;
             alphaChannel = 3;
         }
-        const maskBytes = await mask.imageData.getData({chunky: true});
+        const maskBytes = mask ? await mask.imageData.getData({chunky: true}) : [];
         // An opaque rectangle needs no cover, avoiding additional composite reads.
         let transparent = false;
         for (let i = alphaChannel; i < maskBytes.length; i += mask.imageData.components) if (maskBytes[i] < 255) { transparent = true; break; }
-        const mb = mask.sourceBounds, scale = 2 ** (mask.level || 0);
+        const mb = mask?.sourceBounds, scale = 2 ** (mask?.level || 0);
         const above = [];
         const collect = layers => {
             for (const item of layers || []) {
@@ -81,7 +83,8 @@ export async function captureSlotShape(api, actions, doc, step, cancelled) {
             return false;
         };
         collect(doc.layers);
-        if (!transparent && !above.length && mb && mb.left * scale <= bounds.left && mb.top * scale <= bounds.top && mb.right * scale >= bounds.right && mb.bottom * scale >= bounds.bottom) return null;
+        if (!transparent && !above.length && (!mask || (mb && mb.left * scale <= bounds.left &&
+            mb.top * scale <= bounds.top && mb.right * scale >= bounds.right && mb.bottom * scale >= bounds.bottom))) return null;
         for (const item of above.reverse()) {
             const b = item.bounds;
             if (b && (Number(b.right) <= bounds.left || Number(b.left) >= bounds.right || Number(b.bottom) <= bounds.top || Number(b.top) >= bounds.bottom)) continue;
@@ -100,8 +103,8 @@ export async function captureSlotShape(api, actions, doc, step, cancelled) {
         } finally { if (useFill) layer.fillOpacity = fillOpacity; else layer.visible = visible; }
         const data = slotShapeCover(mask, maskBytes, background, await background.imageData.getData({chunky: true}), bounds, width, height, alphaChannel, foreground);
         if (!data) return null;
-        const blob = await previewPixelBlob(data, width, height, () => { if (cancelled()) throw new Error("Preview interrupted"); });
-        return URL.createObjectURL(blob);
+        const bytes = await rgbaPng(data, width, height, () => { if (cancelled()) throw new Error("Preview interrupted"); }, true);
+        return "data:image/png;base64," + previewBase64(bytes);
     } finally {
         mask?.imageData?.dispose(); background?.imageData?.dispose();
         foreground.forEach(item => item.image.imageData.dispose());

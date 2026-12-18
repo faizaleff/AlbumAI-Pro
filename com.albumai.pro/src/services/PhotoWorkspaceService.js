@@ -1,3 +1,4 @@
+import { importantPhotoKeys, normalizeAlbumPhotoSelects } from "./AlbumPhotoSelects";
 import { storage } from "uxp";
 
 import { importPhotoFolder } from "./FolderService";
@@ -17,6 +18,7 @@ import {
     normalizePhotoEventChapters,
     normalizePhotoStoryOrder,
     movePhotosInStoryOrder,
+    sortAlbumStoryOrder,
     createPhotoEventChapter,
     deleteEmptyPhotoEventChapter,
     assignPhotosToEventChapter,
@@ -221,7 +223,6 @@ export default class PhotoWorkspaceService {
         this.metadataInspector = metadataInspector;
         this.duplicateSource = duplicateSource;
         this.metadataPromise = Promise.resolve();
-        this.metadataCacheRead = Promise.resolve();
         this.metadataStatus = { phase: "idle", total: 0, completed: 0, failed: 0 };
         this.sourceFolder = null;
         this.persistencePromise = Promise.resolve();
@@ -251,6 +252,8 @@ export default class PhotoWorkspaceService {
 
     async importPhotos(folder = null, {
         persistFolderReference = true,
+        onProgress,
+        restoreCachedMetadata = false,
         folderChangeTransactionId = null
     } = {}) {
 
@@ -278,7 +281,11 @@ export default class PhotoWorkspaceService {
             return null;
         }
 
-        const result = await this.importFolder(sourceFolder);
+        const metadataCache = await this.readMetadataCache();
+        if (requestId !== this.importRequestId || !this.isCurrentFolderChange(folderChangeTransactionId)) return null;
+        const result = await this.importFolder(sourceFolder, {
+            onProgress, cachedFileFacts: restoreCachedMetadata ? metadataCache : undefined
+        });
 
         if (
             !result ||
@@ -303,46 +310,25 @@ export default class PhotoWorkspaceService {
             {
                 sameFolder,
                 requestId,
-                folderChangeTransactionId
+                folderChangeTransactionId,
+                metadataCache
             }
         );
         if (!published) return null;
 
-        // Project metadata writes are not part of the folder-open critical
-        // path. Keep them ordered and report failures without blocking paint.
-        this.persistencePromise = this.persistencePromise
-            .catch(() => {})
-            .then(async () => {
-                const persistenceStarted =
-                    this.performance.timestamp();
-                let persistentTokenMs = 0;
-                if (persistFolderReference) {
-                    ({ persistentTokenMs } =
-                        await this.persistProjectState(
-                            persistenceReason
-                        ));
-                }
-                await this.metadataCacheRead;
-                await this.writeMetadataCache();
-                const persistenceCompleted =
-                    this.performance.timestamp();
-                this.performance.recordPersistence({
-                    persistentTokenMs,
-                    projectPersistenceMs:
-                        Math.round(
-                            (
-                                persistenceCompleted -
-                                persistenceStarted
-                            ) * 10
-                        ) / 10
-                });
-            })
-            .catch(error => {
-                console.error(
-                    "Photo metadata persistence:",
-                    error
-                );
-            });
+        if (persistFolderReference) {
+            this.persistencePromise = this.persistencePromise
+                .catch(() => {})
+                .then(async () => {
+                    const started = this.performance.timestamp();
+                    const { persistentTokenMs } = await this.persistProjectState(persistenceReason);
+                    this.performance.recordPersistence({
+                        persistentTokenMs,
+                        projectPersistenceMs: Math.round((this.performance.timestamp() - started) * 10) / 10
+                    });
+                })
+                .catch(error => console.error("Photo folder persistence:", error));
+        }
 
         return this.library.getPhotos();
 
@@ -385,7 +371,8 @@ export default class PhotoWorkspaceService {
         {
             sameFolder = false,
             requestId = this.importRequestId,
-            folderChangeTransactionId = null
+            folderChangeTransactionId = null,
+            metadataCache
         } = {}
     ) {
 
@@ -445,11 +432,16 @@ export default class PhotoWorkspaceService {
             this.reactivateCurrentPhotoWorkspace();
             return false;
         }
+        const cacheIsCurrent = metadataCache === undefined
+            ? undefined : this.applyMetadataCache(images, metadataCache);
+        if (cacheIsCurrent) this.metadataStatus = {phase: "ready", generation: this.lifecycleGeneration,
+            total: images.length, completed: images.length, failed: 0};
         this.reconcilePhotoDecisionCache(images);
         this.reconcilePhotoDuplicateEvidenceCache(images);
         this.reconcilePhotoStoryOrderCache(images);
         this.reconcilePhotoEventChaptersCache(images);
         this.sourceFolder = result.folder;
+        this.thumbnailService.setProjectThumbnailFolder?.(this.projectEngine.getProject()?.workspace?.cache?.thumbnails);
         if (!sameFolder) this.selection.clear();
         // Placeholder mode is the normal browser fallback. Cache hydration is
         // only useful when this bounded session cache already has entries;
@@ -499,7 +491,7 @@ export default class PhotoWorkspaceService {
             overscan,
             ThumbnailPriority.OVERSCAN
         );
-        this.startMetadataExtraction(images, this.lifecycleGeneration);
+        this.startMetadataExtraction(images, this.lifecycleGeneration, {metadataCache, cacheIsCurrent});
 
         return true;
 
@@ -962,6 +954,58 @@ export default class PhotoWorkspaceService {
 
     }
 
+    getAlbumPhotoSelects() {
+        return normalizeAlbumPhotoSelects(this.projectEngine.getProject()?.metadata?.albumPhotoSelects);
+    }
+
+    saveAlbumPhotoSelects(slot, photoKey, projectId) {
+        const operation = this.persistencePromise.catch(() => {}).then(async () => {
+            if (!projectId || this.projectEngine.getProject()?.metadata?.id !== projectId) {
+                throw new Error("The project changed before album selections could be saved.");
+            }
+            const next = normalizeAlbumPhotoSelects({ ...this.getAlbumPhotoSelects(), [slot]: photoKey });
+            await this.projectService.saveProject({ albumPhotoSelects: next }, {
+                reason: "ALBUM_PHOTO_SELECTS_UPDATE"
+            });
+            return next;
+        });
+        this.persistencePromise = operation.catch(() => {});
+        return operation;
+    }
+
+    saveAlbumOrganization(projectId, update) {
+        const operation = this.persistencePromise.catch(() => {}).then(async () => {
+            const project = this.projectEngine.getProject();
+            if (!projectId || project?.metadata?.id !== projectId) {
+                throw new Error("The active project changed.");
+            }
+            const values = update(project.metadata);
+            await this.projectService.saveProject(values, { reason: "ALBUM_ORGANIZATION_UPDATE" });
+            return values;
+        });
+        this.persistencePromise = operation.catch(() => {});
+        return operation;
+    }
+
+    updateImportantPhotos(keys, add, projectId) {
+        return this.updateAlbumCollection("importantAlbumPhotos", keys, add, projectId);
+    }
+
+    updateCouplePortraits(keys, add, projectId) {
+        return this.updateAlbumCollection("couplePortraitPhotos", keys, add, projectId);
+    }
+
+    updateAlbumCollection(field, keys, add, projectId) {
+        return this.saveAlbumOrganization(projectId, metadata => {
+            const values = new Set(importantPhotoKeys(metadata[field]));
+            for (const key of importantPhotoKeys(keys)) {
+                if (add) values.add(key);
+                else values.delete(key);
+            }
+            return { [field]: [...values] };
+        }).then(values => values[field]);
+    }
+
     getPhotoStoryOrder() {
 
         const project = this.projectEngine.getProject();
@@ -986,25 +1030,36 @@ export default class PhotoWorkspaceService {
 
     }
 
-    updatePhotoStoryOrder(sourcePhoto, targetPhoto, selectedPhotos = []) {
+    updatePhotoStoryOrder(sourcePhoto, targetPhoto, selectedPhotos = [], position = "before") {
 
         this.requireProject();
         const projectId =
             this.projectEngine.getProject()?.metadata?.id || null;
-        const previous = this.getPhotoStoryOrder();
         const next = reconcilePhotoStoryOrder(
             movePhotosInStoryOrder(
-                previous,
+                this.getPhotoStoryOrder(),
                 this.library.getPhotos(),
                 sourcePhoto,
                 targetPhoto,
-                selectedPhotos
+                selectedPhotos,
+                position
             ),
             this.library.getPhotos()
         );
-        if (JSON.stringify(previous) === JSON.stringify(next)) {
-            return Promise.resolve(next);
+        return this.savePhotoStoryOrder(next, projectId);
+    }
+
+    sortAlbumStoryOrder(scopes, sort, projectId) {
+        this.requireProject();
+        const next = sortAlbumStoryOrder(this.getPhotoStoryOrder(), this.library.getPhotos(), scopes, sort);
+        return this.savePhotoStoryOrder(next, projectId);
+    }
+
+    savePhotoStoryOrder(next, projectId) {
+        if (this.projectEngine.getProject()?.metadata?.id !== projectId) {
+            return Promise.reject(new Error("The active project changed."));
         }
+        if (JSON.stringify(this.getPhotoStoryOrder()) === JSON.stringify(next)) return Promise.resolve(next);
         this.photoStoryOrder = next;
         const operation = this.persistencePromise
             .catch(() => {})
@@ -1501,10 +1556,10 @@ export default class PhotoWorkspaceService {
 
     }
 
-    startMetadataExtraction(photos, generation) {
+    startMetadataExtraction(photos, generation, cacheOptions) {
 
         const source = Array.isArray(photos) ? photos : [];
-        this.metadataPromise = this.extractMetadata(source, generation)
+        this.metadataPromise = this.extractMetadata(source, generation, cacheOptions)
             .catch(error => {
                 if (generation === this.lifecycleGeneration) {
                     this.metadataStatus = { ...this.metadataStatus, phase: "error" };
@@ -1519,60 +1574,76 @@ export default class PhotoWorkspaceService {
 
     }
 
-    async hydrateMetadataCache(photos, generation) {
+    async readMetadataCache() {
         try {
             const folder = this.projectEngine.getProject()?.workspace?.cache?.metadata;
-            if (!folder?.getEntry) return;
+            if (!folder?.getEntry) return null;
             const file = await folder.getEntry(METADATA_FILE);
             const cache = JSON.parse(await file.read());
-            if (generation !== this.lifecycleGeneration || cache.schemaVersion !== 2) return;
-            const byId = new Map((cache.photos || []).map(photo => [photo.id, photo]));
-            for (const photo of photos) {
-                const saved = byId.get(photo.id);
-                // Unknown revisions and incomplete records must be inspected again.
-                if (!saved?.metadataLoaded || !saved.cameraMetadataLoaded ||
-                    !(saved.width > 0 && saved.height > 0) ||
-                    !(Number(photo.fileSize) > 0) || !revisionValue(photo.modified) ||
-                    !sameSourceRevision(saved, photo)) continue;
-                for (const key of METADATA_FIELDS) photo[key] = saved[key];
-                photo.metadataLoaded = photo.cameraMetadataLoaded = true;
-            }
-        } catch (_) { /* Missing/old/corrupt cache falls back to source metadata. */ }
+            if (cache.schemaVersion !== 2 || !Array.isArray(cache.photos)) return null;
+            return new Map(cache.photos.map(photo => [photo.id, photo]));
+        } catch {
+            return null;
+        }
     }
 
-    async extractMetadata(photos, generation) {
-        if (generation !== this.lifecycleGeneration) return;
-        const status = { phase: "reading", generation, total: photos.length, completed: 0, failed: 0 };
-        this.metadataStatus = status;
-        this.refreshService.refresh();
-        const resume = this.metadataScheduler.holdRefinements?.();
-        let updated = 0, lastRefresh = Date.now();
-        try {
-            this.metadataCacheRead = this.hydrateMetadataCache(photos, generation);
-            await this.metadataCacheRead;
-            for (let index = 0; index < photos.length; index++) {
-                if (generation !== this.lifecycleGeneration) return;
-                const photo = photos[index];
-                if (this.metadataInspector.supports(photo) && !(photo.metadataLoaded && photo.cameraMetadataLoaded)) {
-                    const facts = await this.readMetadata(photo, generation, index);
-                    if (generation !== this.lifecycleGeneration) return;
-                    if (facts?.width > 0 && facts?.height > 0) {
-                        Object.assign(photo, facts, { metadataLoaded: true, cameraMetadataLoaded: true, metadataReadFailed: false });
-                        updated++;
-                    } else {
-                        photo.metadataReadFailed = true;
-                        status.failed++;
-                    }
-                }
-                status.completed++;
-                if (Date.now() - lastRefresh >= 50) {
-                    lastRefresh = Date.now(); this.refreshService.refresh();
+    applyMetadataCache(photos, cache) {
+        if (!cache) return false;
+        let matches = 0;
+        for (const photo of photos) {
+            const saved = cache.get(photo.id);
+            if (!saved || !(Number(photo.fileSize) > 0) || !revisionValue(photo.modified) ||
+                !sameSourceRevision(saved, photo)) continue;
+            if (this.metadataInspector.supports(photo)) {
+                if (!saved.metadataLoaded || !saved.cameraMetadataLoaded ||
+                    !(saved.width > 0 && saved.height > 0)) continue;
+                if (!(photo.metadataLoaded && photo.cameraMetadataLoaded)) {
+                    for (const key of METADATA_FIELDS) photo[key] = saved[key];
+                    photo.metadataLoaded = photo.cameraMetadataLoaded = true;
+                    photo.metadataReadFailed = false;
                 }
             }
+            matches++;
+        }
+        return matches === photos.length && cache.size === photos.length;
+    }
+
+    async extractMetadata(photos, generation, {metadataCache, cacheIsCurrent} = {}) {
+        if (generation !== this.lifecycleGeneration) return;
+        const cache = metadataCache === undefined ? await this.readMetadataCache() : metadataCache;
+        if (generation !== this.lifecycleGeneration) return;
+        const current = cacheIsCurrent ?? this.applyMetadataCache(photos, cache);
+        const pending = photos.filter(photo => this.metadataInspector.supports(photo) &&
+            !(photo.metadataLoaded && photo.cameraMetadataLoaded));
+        const status = {phase: pending.length ? "reading" : "ready", generation,
+            total: pending.length || photos.length, completed: pending.length ? 0 : photos.length, failed: 0};
+        this.metadataStatus = status;
+        if (!pending.length && current) return;
+        if (pending.length) this.refreshService.refresh();
+        let updated = 0, lastRefresh = Date.now();
+        for (const [index, photo] of pending.entries()) {
             if (generation !== this.lifecycleGeneration) return;
-            // Publish final facts so camera/event/burst groups render before the gate opens.
+            const facts = await this.readMetadata(photo, generation, index);
+            if (generation !== this.lifecycleGeneration) return;
+            if (facts?.width > 0 && facts?.height > 0) {
+                Object.assign(photo, facts, {metadataLoaded: true, cameraMetadataLoaded: true, metadataReadFailed: false});
+                updated++;
+            } else {
+                photo.metadataReadFailed = true;
+                status.failed++;
+            }
+            status.completed++;
+            if (Date.now() - lastRefresh >= 50) {
+                lastRefresh = Date.now(); this.refreshService.refresh();
+            }
+        }
+        if (generation !== this.lifecycleGeneration) return;
+        // Publish final facts so camera/event/burst groups render before the gate opens.
+        if (pending.length) {
             status.phase = "grouping";
             this.refreshService.refresh();
+        }
+        if (!current) {
             try {
                 const cacheWrite = this.persistencePromise.catch(() => {}).then(() =>
                     generation === this.lifecycleGeneration ? this.writeMetadataCache(photos) : null);
@@ -1581,11 +1652,11 @@ export default class PhotoWorkspaceService {
             } catch (error) {
                 this.performance.trace?.("PHOTO_METADATA_CACHE_FAILURE", { generation, errorName: error?.name || "Error" });
             }
-            if (generation !== this.lifecycleGeneration) return;
-            status.phase = "ready";
-            this.refreshService.refresh();
-            this.performance.trace?.("PHOTO_METADATA_BATCH_COMPLETE", { generation, inspected: photos.length, updated, failed: status.failed });
-        } finally { resume?.(); }
+        }
+        if (generation !== this.lifecycleGeneration) return;
+        status.phase = "ready";
+        this.refreshService.refresh();
+        this.performance.trace?.("PHOTO_METADATA_BATCH_COMPLETE", { generation, inspected: pending.length, updated, failed: status.failed });
     }
 
     readMetadata(photo, generation, index) {
@@ -1606,7 +1677,8 @@ export default class PhotoWorkspaceService {
                         release();
                         return;
                     }
-                    this.metadataSource.readBinary(photo)
+                    const read = this.metadataSource.readJpegHeader || this.metadataSource.readBinary;
+                    read.call(this.metadataSource, photo)
                         .then(binary => {
                             if (
                                 settled ||
@@ -1633,7 +1705,7 @@ export default class PhotoWorkspaceService {
                         .finally(release);
                 },
                 {
-                    priority: 1,
+                    priority: 2,
                     timeoutMs: 30000,
                     generation,
                     onTimeout: () => finish(null),
@@ -1668,6 +1740,7 @@ export default class PhotoWorkspaceService {
         this.selection.clear();
         this.library.load([]);
         this.sourceFolder = null;
+        this.thumbnailService.setProjectThumbnailFolder?.(null);
         this.photoDecisionProjectId = null;
         this.photoDecisions = normalizePhotoDecisions();
         this.photoDecisionsPersisted = this.photoDecisions;

@@ -1,3 +1,4 @@
+import {applySlotLayout,finalizeSlotLayers} from "../services/ApplySlotLayout";
 import { PsdPreviews } from "../services/TemplateDocumentReader";
 import ReplacementRequest from "../placement/ReplacementRequest";
 import ProjectExecutionSummary, {
@@ -67,9 +68,10 @@ export default class ProjectExecutor {
     } = {}) {
 
         const queue = new TemplateQueue(templates || this.templates());
-        const selected = this.selectedPhotos(photos, selectedPhotoIds);
+        const textOnly = sheetContext?.slots?.length === 0 && (sheetContext?.typographyAssignments?.length > 0 || sheetContext?.slotLayout?.length > 0);
+        const selected = textOnly ? [] : this.selectedPhotos(photos, selectedPhotoIds);
 
-        if (selected.length === 0) {
+        if (selected.length === 0 && !textOnly) {
             if (Array.isArray(selectedPhotoIds) && selectedPhotoIds.length > 0) {
                 const error = new Error("Referenced photos for this sheet could not be found in the photo library.");
                 error.code = "MISSING_REFERENCED_PHOTOS";
@@ -111,23 +113,27 @@ export default class ProjectExecutor {
                     });
                 };
                 try {
-                    if (distribution.cursor >= distribution.selected.length) {
+                    if (!textOnly && distribution.cursor >= distribution.selected.length) {
                         return this.skippedNoPhotos(descriptor, distribution);
                     }
                     Logger.info(`BATCH_TEMPLATE_BEGIN: ${descriptor?.name || "PSD Template"} (${index + 1}/${total})`);
                     emitStage("OPENING");
                     template = resolveTemplate ? await resolveTemplate(descriptor) : descriptor;
+                    if(sheetContext?.slotLayout?.length){
+                        const adjusted=await applySlotLayout(template,sheetContext);
+                        template=adjusted.template;sheetContext=adjusted.sheetContext;
+                    }
                     Logger.info(`BATCH_OPEN_DONE: ${descriptor?.name || template?.name || "PSD Template"}`);
                     Logger.info(`OPEN_PSD_DONE: ${descriptor?.name || template?.name || "PSD Template"}`);
                     Logger.info(`SMART_OBJECTS_READY: ${template?.smartObjects?.length || 0}`);
                     emitStage("VALIDATING");
                     const afterOpen = cancelled("OPENING");
                     if (afterOpen) return afterOpen;
-                    if (!template?.smartObjects?.some(slot => slot?.layerId != null)) {
+                    if (!textOnly && !template?.smartObjects?.some(slot => slot?.layerId != null)) {
                         completed = true;
                         return this.skippedNoPhotos(descriptor, distribution, "No Smart Object slots; skipped.");
                     }
-                    const allocation = this.allocatePhotos(template, distribution);
+                    const allocation = textOnly ? {startCursor:0,endCursor:0,remainingPhotos:0,photos:[],warning:null} : this.allocatePhotos(template, distribution);
                     const result = await this.executeTemplate({ project, photos: allocation.photos, template, descriptor, autoSaveEnabled, autoSaveMode,
                         onAutoSaveResult, exportEnabled, exportFormat, onExportResult, onStageProgress: emitStage, cancellationController, sheetContext
                     });
@@ -252,13 +258,14 @@ export default class ProjectExecutor {
         const context = this.documentContext(template, descriptor);
         Logger.info(`START TEMPLATE: ${context.documentName}`);
         Logger.info(`QUEUE DOCUMENT ID: ${context.documentId}`);
-        this.templateRegistry.register(template);
+        if(!sheetContext?.slotLayout?.length)this.templateRegistry.register(template);
         await this.activateContext(context, "EXECUTION");
         onStageProgress?.("PLANNING");
         const slotAssignments = Array.isArray(sheetContext?.slots)
             ? sheetContext.slots
             : [];
-        const placementResult = this.photoPlacementEngine.plan({
+        const textOnly = sheetContext?.slots?.length === 0 && (sheetContext?.typographyAssignments?.length > 0 || sheetContext?.slotLayout?.length > 0);
+        const placementResult = textOnly ? {assignments: []} : this.photoPlacementEngine.plan({
             project,
             photos,
             template,
@@ -267,18 +274,18 @@ export default class ProjectExecutor {
                 : {}
         });
         Logger.info(`TEMPLATE_ASSIGNMENT_COUNT: ${placementResult.assignments?.length || 0}`);
-        this.requireReplacementPlan(placementResult, null, null, context);
+        if (!textOnly) this.requireReplacementPlan(placementResult, null, null, context);
         await this.activateContext(context, "EXECUTION PLAN");
-        const executionPlan = this.placementExecutionPlanBuilder.build({ placementResult, project, template, photos });
+        const executionPlan = textOnly ? {steps: []} : this.placementExecutionPlanBuilder.build({ placementResult, project, template, photos });
         Logger.info(`TEMPLATE_PLAN_STEP_COUNT: ${executionPlan.steps?.length || 0}`);
-        this.requireReplacementPlan(placementResult, executionPlan, null, context);
-        const request = new ReplacementRequest({ executionPlan });
+        if (!textOnly) this.requireReplacementPlan(placementResult, executionPlan, null, context);
+        const request = textOnly ? {steps: []} : new ReplacementRequest({ executionPlan });
         Logger.info(`TEMPLATE_REQUEST_STEP_COUNT: ${request.steps?.length || 0}`);
-        this.requireReplacementPlan(placementResult, executionPlan, request, context);
+        if (!textOnly) this.requireReplacementPlan(placementResult, executionPlan, request, context);
         if (cancellationController?.isCancellationRequested()) return { status: "CANCELLED", cancelledAtStage: "PLANNING" };
         await this.activateContext(context, "REPLACEMENT");
         onStageProgress?.("REPLACING");
-        const executionSummary = await this.replacementBatchExecutor.execute(request, { photos, templateName: template.name });
+        const executionSummary = textOnly ? {status:"COMPLETED",completedSteps:0,failedSteps:0} : await this.replacementBatchExecutor.execute(request, { photos, templateName: template.name });
         Logger.info(`BATCH_REPLACE_DONE: ${context.documentName}`);
         Logger.info(`REPLACEMENT_DONE: ${context.documentName}`);
         Logger.info(`TEMPLATE_REPLACEMENT_STATUS: ${executionSummary.status}`);
@@ -317,6 +324,8 @@ export default class ProjectExecutor {
             }
         }
 
+        if (executionSummary.status === "COMPLETED") await finalizeSlotLayers(template,sheetContext);
+
         if (cancellationController?.isCancellationRequested()) {
             return {
                 status: "CANCELLED",
@@ -353,7 +362,9 @@ export default class ProjectExecutor {
         if (typeof onExportResult === "function") onExportResult(exportResult);
         if (cancellationController?.isCancellationRequested()) return { status: "CANCELLED", cancelledAtStage: "EXPORTING", executionSummary, placementResult, executionPlan, replacementRequest: request, autoSaveResult, exportResult };
 
-        const succeeded = this.isTemplateSuccessful({
+        const succeeded = textOnly ? (!typographyAssignments.length || typographyResult?.status === "SUCCESS") &&
+            !(autoSaveEnabled && autoSaveResult?.status === AutoSaveStatus.FAILED) &&
+            !(exportEnabled && exportResult?.status === ExportStatus.FAILED) : this.isTemplateSuccessful({
             placementResult,
             executionPlan,
             request,
@@ -367,10 +378,18 @@ export default class ProjectExecutor {
         const failed = !succeeded;
         if (sheetContext?.previewKey && succeeded && !cancellationController?.isCancellationRequested()) {
             const job = PsdPreviews.get(sheetContext.previewKey)?.job;
-            if (job) await PsdPreviews.capture(sheetContext.previewKey, context.documentId, job,
-                () => cancellationController?.isCancellationRequested() === true,
-                (template.smartObjects || []).map(slot => ({slotLayerId: slot.layerId, slotBounds: slot.bounds})).concat(
-                    executionPlan.steps.filter(step => !(template.smartObjects || []).some(slot => String(slot.layerId) === String(step.slotLayerId)))));
+            if (job) {
+                const slots = template.smartObjects || [];
+                const steps = new Map(executionPlan.steps.map(step => [String(step.slotLayerId), step]));
+                const previewSlots = slots.map(slot => ({
+                    ...steps.get(String(slot.layerId)),
+                    slotLayerId: slot.layerId, logicalSlotId: slot.logicalSlotId, slotBounds: slot.bounds
+                }));
+                const knownSlots = new Set(slots.map(slot => String(slot.layerId)));
+                await PsdPreviews.capture(sheetContext.previewKey, context.documentId, job,
+                    () => cancellationController?.isCancellationRequested() === true,
+                    previewSlots.concat(executionPlan.steps.filter(step => !knownSlots.has(String(step.slotLayerId)))));
+            }
         }
         Logger.info(`END TEMPLATE: ${context.documentName} — ${failed ? "FAILED" : "COMPLETED"}`);
 

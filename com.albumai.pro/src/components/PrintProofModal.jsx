@@ -3,7 +3,7 @@ import React, { useState, useMemo } from "react";
 import { preflightAlbumForPrint } from "../services/PrintExportPresetEngine";
 
 export default function PrintProofModal({ isOpen = false, onClose, album = null, photos = [],
-    templates = [], onExportPrint, onCancel, disabled = false }) {
+    templates = [], scope = "album", onExportPrint, onCancel, disabled = false }) {
     const [isExporting, setIsExporting] = useState(false);
     const [stopping, setStopping] = useState(false);
     const [progress, setProgress] = useState(null);
@@ -22,13 +22,15 @@ export default function PrintProofModal({ isOpen = false, onClose, album = null,
             if (!summary) throw new Error("Export did not return a result.");
             setResult(summary);
         } catch (failure) {
-            setError(failure?.message || "Export failed.");
+            const reasons = failure?.reasonCodes?.join(", ");
+            setError([failure?.message || "Export failed.", reasons].filter(Boolean).join(" "));
             if (failure?.summary) setResult(failure.summary);
         } finally { setIsExporting(false); }
     };
-    return <div className="print-proof-modal-backdrop" role="dialog" aria-modal="true" aria-label="Export album" onClick={close}>
+    const title = scope === "box" ? "Export Box" : "Export album";
+    return <div className="print-proof-modal-backdrop" role="dialog" aria-modal="true" aria-label={title} onClick={close}>
         <div className="print-proof-modal-container design-flow-dialog" onClick={event => event.stopPropagation()}>
-            <div className="print-proof-modal-header"><h3>Export album</h3>
+            <div className="print-proof-modal-header"><h3>{title}</h3>
                 <Button className="design-flow-action" disabled={isExporting} onClick={close}>Close</Button></div>
             <div className="print-proof-modal-body">
                 <p>{preflight?.totalSheets || 0} spreads · Editable PSD + JPEG</p>
@@ -53,7 +55,7 @@ export default function PrintProofModal({ isOpen = false, onClose, album = null,
             </div>
             <div className="print-proof-modal-footer">
                 {isExporting ? <Button className="design-flow-action" disabled={stopping} onClick={() => { setStopping(true); onCancel?.(); }}>Cancel export</Button>
-                    : <Button className="design-flow-action" disabled={disabled || !preflight?.isReadyForPrint} onClick={run}>Export all spreads</Button>}
+                    : <Button className="design-flow-action" disabled={disabled || !preflight?.isReadyForPrint} onClick={run}>{scope === "box" ? "Export Box" : "Export all spreads"}</Button>}
             </div>
         </div>
     </div>;

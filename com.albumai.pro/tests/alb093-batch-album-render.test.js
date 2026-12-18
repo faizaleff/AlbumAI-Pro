@@ -458,6 +458,17 @@ export async function runAlb093Tests() {
         check(!controller.isAlbumSheetMutationLocked(), "Album lock is released after cancellation");
     }
 
+    {
+        const sheet={id:'edited',templateId:'template-01',slotLayout:[{id:'4',deleted:true},{id:'slot-new',added:true,x:.1,y:.1,width:.3,height:.4}],slots:[{slotId:2,photoId:'p1'},{slotId:'slot-new',photoId:'p2'}]};
+        const request=value=>createAlbumBatchRenderRequest({projectId:'project-edited',album:{schemaVersion:1,sheets:[value]},registry:templateRegistry,selectedPhotoIds:[],options:{requireCompleteSpreads:true}});
+        const valid=request(sheet);
+        check(valid.accepted, 'Batch export accepts a filled added slot and excludes the deleted original');
+        const duplicate=request({...sheet,slots:[sheet.slots[0],sheet.slots[0]]});
+        check(!duplicate.accepted && duplicate.reasonCodes.includes(AlbumSheetRenderReason.INCOMPLETE_SPREADS), 'Duplicate assignments do not satisfy new-slot completeness');
+        const dangling=request({...sheet,slots:[sheet.slots[0],{slotId:4,photoId:'p2'}]});
+        check(!dangling.accepted, 'Deleted original assignment does not fill the new slot');
+    }
+
     console.info(`PASS ALB-093: All assertions passed (${assertions} assertions).`);
 }
 

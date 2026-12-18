@@ -1,6 +1,22 @@
 // Display-ready RGBA pixels: no lossy JPEG re-encode on the interactive path.
 // Photoshop UXP 7+ accepts ImageBlob; older hosts get a lossless stored PNG.
 const crcTable = new Uint32Array(256);
+// Do not use the minimal jpeg-js Buffer adapter for text encoding.
+export function previewBase64(bytes) {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const parts = [];
+    for (let offset = 0; offset < bytes.length; offset += 12288) {
+        let text = "";
+        for (let i = offset; i < Math.min(offset + 12288, bytes.length); i += 3) {
+            const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+            text += alphabet[n >>> 18] + alphabet[(n >>> 12) & 63] +
+                (i + 1 < bytes.length ? alphabet[(n >>> 6) & 63] : "=") +
+                (i + 2 < bytes.length ? alphabet[n & 63] : "=");
+        }
+        parts.push(text);
+    }
+    return parts.join("");
+}
 for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
@@ -19,7 +35,7 @@ function chunk(type, data) {
     return out;
 }
 
-export async function rgbaPng(data, width, height, check = () => {}) {
+export async function rgbaPng(data, width, height, check = () => {}, bytes = false) {
     const rowSize = width * 4 + 1;
     const raw = new Uint8Array(rowSize * height);
     for (let y = 0; y < height; y++) {
@@ -51,6 +67,12 @@ export async function rgbaPng(data, width, height, check = () => {}) {
         await new Promise(resolve => setTimeout(resolve, 0));
     }
     parts.push(chunk("IEND", new Uint8Array()));
+    if (bytes) {
+        const result = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+        let offset = 0;
+        for (const part of parts) { result.set(part, offset); offset += part.length; }
+        return result;
+    }
     return new Blob(parts, { type: "image/png" });
 }
 

@@ -278,6 +278,29 @@ class ImageSourceCapabilityService {
 
     }
 
+    async readJpegHeader(photo) {
+        const { candidate } = getCanonicalPhotoEntry(photo);
+        if (!candidate?.nativePath || !SoftwareJpegRenderer.supports(photo)) {
+            return this.readBinary(photo);
+        }
+        let fs, fd;
+        try {
+            // Use the URL of the file the user has already selected. Some host
+            // versions only support Entry.read(), which remains the fallback.
+            fs = require("fs");
+            const url = await require("uxp").storage.localFileSystem.getFsUrl(candidate);
+            fd = await fs.open(url, "r");
+            const header = new ArrayBuffer(256 * 1024);
+            const {bytesRead} = await fs.read(fd, header, 0, header.byteLength, 0);
+            if (bytesRead > 0) return new Uint8Array(header, 0, bytesRead);
+        } catch (_) {
+            return this.readBinary(photo);
+        } finally {
+            if (fd != null) await fs.close(fd).catch(() => {});
+        }
+        return this.readBinary(photo);
+    }
+
     supportsReducedProfiles(photoOrPhotos = null) {
 
         if (Array.isArray(photoOrPhotos)) {
@@ -547,13 +570,16 @@ class ImageSourceCapabilityService {
     async renderProfile(photo, {
         maxEdge,
         embeddedOnly = false,
+        thumbnailJpeg = false,
         quality,
         lifecycle = null,
         resolveCachedSource = null
     }) {
 
         lifecycle?.throwIfCancelled?.("before-read");
-        const binary = await this.readBinary(photo, maxEdge > 512);
+        const binary = embeddedOnly
+            ? await this.readJpegHeader(photo)
+            : await this.readBinary(photo, maxEdge > 512);
         lifecycle?.throwIfCancelled?.("after-read");
         if (!SoftwareJpegRenderer.supports(photo)) {
             const error = new Error(
@@ -582,6 +608,7 @@ class ImageSourceCapabilityService {
             ...await SoftwareJpegRenderer.render(binary, {
                 maxEdge,
                 embeddedOnly,
+                thumbnailJpeg,
                 quality,
                 cacheKey: maxEdge > 512 ? contentIdentity : null,
                 lifecycle

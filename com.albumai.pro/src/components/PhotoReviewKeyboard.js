@@ -8,7 +8,7 @@ export function photoReviewKey(event) {
     if (key && key !== "Unidentified") return aliases[key] || key;
     if (/^(Digit|Numpad)[0-5]$/.test(event.code || "")) return event.code.slice(-1);
     if (/^Key[A-Z]$/.test(event.code || "")) return event.code.slice(-1).toLowerCase();
-    return aliases[event.code] || event.code || ({ 27: "Escape", 32: " " })[event.keyCode] || "";
+    return aliases[event.code] || event.code || ({ 27: "Escape", 32: " ", 37: "ArrowLeft", 38: "ArrowUp", 39: "ArrowRight", 40: "ArrowDown" })[event.keyCode] || "";
 }
 
 // UXP may route native-control keys to either root. Handle one event only once.
@@ -25,13 +25,50 @@ export function bindPhotoReviewKeys(handler, roots = [window, document]) {
 
 export function blocksPhotoReviewKeys(target) {
     const element = target?.closest ? target : target?.parentElement;
+    if (element?.closest?.("[data-photo-review-keys]")) return false;
     return !!element?.closest?.(
-        'input, textarea, select, sp-textfield, sp-textarea, sp-picker, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="slider"], .library-toolbar, .photo-library-sidebar'
+        'input, textarea, select, sp-textfield, sp-textarea, sp-picker, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="slider"], .workspace-top-bar, .workspace-shortcut-panel, .library-toolbar, .photo-library-sidebar'
     );
 }
 
 export function focusPhotoReviewViewport(viewport) {
-    focusWithoutMovingLibrary(viewport);
+    const input = viewport?.querySelector?.("[data-photo-review-keys]");
+    focusWithoutMovingLibrary(input || viewport);
+}
+
+export function refocusPhotoReviewViewport(viewport) {
+    if (!viewport) return;
+    focusPhotoReviewViewport(viewport);
+    setTimeout(() => {
+        const active = document.activeElement;
+        if (document.body.contains(viewport) &&
+            (!active || active === document.body || !document.body.contains(active) || viewport.contains(active)) &&
+            (!document.body.classList.contains("review-open") || viewport.closest(".review-overlay"))) {
+            focusPhotoReviewViewport(viewport);
+        }
+    }, 30);
+}
+
+// A native UXP text control can receive a key without window/document capture.
+export function relayPhotoReviewKey(event) {
+    const key = photoReviewKey(event);
+    if (event.defaultPrevented || !/^( |Escape|Arrow(Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/.test(key)) return;
+    const relay = new Event("keydown", {bubbles: true, cancelable: true});
+    const {repeat, ctrlKey, metaKey, altKey, shiftKey, isComposing} = event;
+    Object.assign(relay, {key, repeat, ctrlKey, metaKey, altKey, shiftKey, isComposing});
+    document.dispatchEvent(relay);
+    if (relay.defaultPrevented) event.preventDefault();
+}
+
+// Some UXP hosts send printable Space through the native input event alone.
+export function photoReviewInput(event) {
+    const input = event.currentTarget;
+    const value = input.value;
+    input.value = "";
+    if (value !== " ") return;
+    const key = new Event("keydown", {bubbles: true, cancelable: true});
+    Object.assign(key, {key: " ", code: "Space"});
+    input.dispatchEvent(key);
 }
 
 // Native UXP pointer actions can clear activeElement without a focusin event.

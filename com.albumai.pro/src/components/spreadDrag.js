@@ -1,3 +1,5 @@
+import {ownsPreviewTextGesture} from "./PreviewTextInteractions";
+import {unstable_batchedUpdates} from "react-dom";
 // One workspace-level gesture survives switching the visible spread during a drag.
 export function transferSpreadPhoto(source, target, from, to) {
     const photo = source.find(slot => String(slot.slotId) === String(from));
@@ -13,7 +15,7 @@ export function bindSpreadDrag(root, get, doc = document, host = window) {
     const request = fn => host.requestAnimationFrame ? host.requestAnimationFrame(fn) : setTimeout(fn, 16);
     const cancel = id => host.cancelAnimationFrame ? host.cancelAnimationFrame(id) : clearTimeout(id);
     let ghost;
-    let drag, moved = false, suppress = false, timer, hover, frame, point;
+    let drag, moved = false, suppress = false, timer, hover, frame, point, moveFrame, pendingMove;
     const cards = () => Array.from(root.querySelectorAll('[data-spread-card]'));
     const inside = (node, p) => { const r = node.getBoundingClientRect(); return p.clientX >= r.left && p.clientX < r.right && p.clientY >= r.top && p.clientY < r.bottom; };
     const cardAt = p => cards().find(node => inside(node, p));
@@ -26,9 +28,12 @@ export function bindSpreadDrag(root, get, doc = document, host = window) {
     };
     const clear = () => {
         get().live?.(null);
+        drag?.node?.removeAttribute?.('data-position-drag');
         if (ghost) {ghost.remove(); ghost = null;}
         clearTimeout(timer); timer = null; hover = null;
         if (frame != null) cancel(frame);
+        if (moveFrame != null) cancel(moveFrame);
+        moveFrame = null; pendingMove = null;
         frame = null; drag = null; moved = false;
         cards().forEach(node => node.removeAttribute('data-drag-target'));
     };
@@ -45,23 +50,27 @@ export function bindSpreadDrag(root, get, doc = document, host = window) {
         frame = request(tick);
     };
     const down = e => {
-        clear(); suppress = false;
+        if (drag) clear();
+        suppress = false;
         const state = get(); if (state.disabled || (e.button != null && e.button !== 0)) return;
-        if (e.target?.closest?.('[data-spread-action]')) return;
+        if (e.target?.closest?.('[data-spread-action], [data-slot-editor], [data-design-toolbar], [data-preview-text], [data-text-create]')) return;
+        const preview = root.querySelector('.design-canvas-scroll .design-preview-image');
+        if (ownsPreviewTextGesture(preview,e)) return;
         const card = e.target?.closest?.('[data-spread-card]');
         const candidate = e.target?.closest?.('[data-drop-slot]');
         const slot = candidate && root.querySelector('.design-canvas-scroll')?.contains(candidate) ? candidate : slotAt(e);
         const asset = e.target?.closest?.('[data-asset-photo]');
         if (card) drag = {sheet: card.getAttribute('data-spread-card'), x:e.clientX,y:e.clientY, node:card};
-        else if (slot) drag = {sheet:state.sheetId, slot:slot.getAttribute('data-drop-slot'), x:e.clientX,y:e.clientY, node:slot};
+        else if (slot && state.photoTool !== 'zoom') drag = {sheet:state.sheetId, slot:slot.getAttribute('data-drop-slot'), x:e.clientX,y:e.clientY, node:slot};
         else if (asset) drag = {asset:true,x:e.clientX,y:e.clientY,node:asset};
     };
-    const move = e => {
-        if (!drag) return;
-        if (get().disabled) {clear();return;}
-        if (!moved && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<5) return;
-        moved = true; suppress = true; point = e; e.preventDefault();
-        if (!ghost && doc.createElement) {
+    const drawMove = e => {
+        const slot = slotAt(e);
+        const withinSource = drag.slot != null && get().sheetId === drag.sheet && slot === drag.node;
+        if (withinSource) drag.node.setAttribute?.('data-position-drag', 'true');
+        else drag.node.removeAttribute?.('data-position-drag');
+        if (withinSource && ghost) {ghost.remove(); ghost = null;}
+        if (!withinSource && !ghost && doc.createElement) {
             ghost = doc.createElement('div'); ghost.className = 'design-drag-ghost';
             const image = drag.node.querySelector?.('img');
             if (image?.src) {const copy = doc.createElement('img'); copy.src = image.src; ghost.appendChild(copy);}
@@ -70,22 +79,34 @@ export function bindSpreadDrag(root, get, doc = document, host = window) {
         }
         if (ghost) {ghost.style.left = (e.clientX+14)+'px'; ghost.style.top = (e.clientY+14)+'px';}
         if (frame == null) frame = request(tick);
-        const slot = slotAt(e);
         if (drag.slot != null && get().sheetId === drag.sheet && slot?.getAttribute('data-drop-slot') === drag.slot) {
             const r = slot.getBoundingClientRect();
             get().live?.({id:drag.slot,x:(e.clientX-drag.x)/(r.right-r.left),y:(e.clientY-drag.y)/(r.bottom-r.top)});
         } else get().live?.(null);
         const card = cardAt(e), id = card?.getAttribute('data-spread-card');
-        cards().forEach(node => node.removeAttribute('data-drag-target'));
-        card?.setAttribute('data-drag-target','true');
         if (id !== hover) {
+            cards().forEach(node => node.removeAttribute('data-drag-target'));
+            card?.setAttribute('data-drag-target','true');
             clearTimeout(timer); hover = id;
             if (drag.slot != null && id && id !== get().sheetId) timer = setTimeout(() => {
                 if (drag && get().canTransfer(drag.sheet, drag.slot)) get().select(id);
             }, 450);
         }
     };
-    const up = e => {
+    const move = e => {
+        if (!drag) return;
+        if (get().disabled) {clear();return;}
+        if (!moved && Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<5) return;
+        const firstMove = !moved;
+        moved = true; suppress = true; point = e; e.preventDefault();
+        if (firstMove) {drawMove(e);return;}
+        pendingMove = e;
+        if (moveFrame == null) moveFrame = request(() => {
+            moveFrame = null;
+            if (drag && pendingMove) drawMove(pendingMove);
+        });
+    };
+    const up = e => unstable_batchedUpdates(() => {
         if (!drag) return;
         const state = get();
         if (moved && !state.disabled && (e.button == null || e.button === 0)) {
@@ -106,7 +127,7 @@ export function bindSpreadDrag(root, get, doc = document, host = window) {
             }
         }
         clear();
-    };
+    });
     const click = e => {if(suppress){e.preventDefault();e.stopPropagation();suppress=false;}};
     const key = e => {if(e.key==='Escape') clear();};
     const nativeDrag = e => {if(drag) e.preventDefault();};

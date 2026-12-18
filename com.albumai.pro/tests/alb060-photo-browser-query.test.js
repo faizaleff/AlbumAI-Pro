@@ -1,7 +1,9 @@
 import assert from "assert";
 
 import {
+    applyPhotoStoryOrder,
     createPhotoDecisionLookup,
+    sortAlbumStoryOrder,
     hasActivePhotoBrowserFilters,
     normalizePhotoDecisions,
     normalizePhotoBrowserPreferences,
@@ -293,3 +295,15 @@ test("refresh reconciliation retains available decisions and removes stale keys"
 });
 
 console.info(`ALB-060 photo browser query tests complete: ${assertions} assertions.`);
+
+test("album capture sort handles EXIF dates and preserves event positions for grouped scopes", () => {
+    const a = photo("a", {metadata: {dateTaken: "2026:08:11 10:03:00"}});
+    const b = photo("b", {metadata: {dateTaken: "2026:08:11 10:01:00"}});
+    const c = photo("c", {metadata: {dateTaken: "2026:08:11 10:00:00"}});
+    const source = [a, c, b];
+    const sorted = (scopes, direction) => applyPhotoStoryOrder(source,
+        sortAlbumStoryOrder({}, source, scopes, {field: "taken", direction})).map(item => item.id);
+    assert.deepStrictEqual(sorted([[a, b], [c]], "asc"), ["b", "c", "a"]);
+    assert.deepStrictEqual(sorted([source], "desc"), ["a", "b", "c"]);
+    assert.deepStrictEqual(sorted([source], "asc"), ["c", "b", "a"]);
+});

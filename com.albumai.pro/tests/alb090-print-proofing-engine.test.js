@@ -209,6 +209,34 @@ export async function runAlb090Tests() {
         check(html.includes("Export all spreads") && html.includes("disabled"), "Export all spreads button is disabled");
     }
 
+    // Export uses the edited spread's logical slots, not only the source PSD.
+    {
+        const templates=[{id:'edited',smartObjects:[{layerId:1},{layerId:2}]}];
+        const photos=[{id:'p',name:'portrait.jpg',width:4000,height:6000}];
+        const frame={id:'slot-new',added:true,x:.1,y:.1,width:.3,height:.4};
+        const base={id:'spread-edited',label:'Edited spread',templateId:'edited',slotLayout:[{id:'2',deleted:true},frame],slots:[{slotId:1,photoId:'p'},{slotId:'slot-new',photoId:'p'}]};
+        const test=sheet=>preflightAlbumForPrint({album:{sheets:[sheet]},templates,photos});
+        for(const shape of ['rectangle','ellipse','freehand']){
+            const sheet={...base,slotLayout:[{id:'2',deleted:true},{...frame,shape,...(shape==='freehand'?{points:[{x:0,y:0},{x:1,y:0},{x:.5,y:1}]}:{})}]};
+            const result=test(sheet);
+            check(result.isReadyForPrint && result.totalSlots===2 && result.filledSlots===2, 'Added '+shape+' slot exports after an original slot is removed');
+            check(result.blockingIssues.length===0 && result.unfilledSlots===0, 'No false invalid-slot or missing-slot alert for edited layout');
+        }
+        const empty=test({...base,slots:[base.slots[0]]});
+        check(!empty.isReadyForPrint && empty.unfilledSlots===1, 'New empty slot is reported as empty, not invalid');
+        const duplicate=test({...base,slots:[base.slots[0],base.slots[0]]});
+        check(!duplicate.isReadyForPrint && duplicate.unfilledSlots===1 && duplicate.blockingIssues[0].includes('more than one'), 'Duplicate assignment cannot conceal an empty added slot');
+        const unknown=test({...base,slots:[...base.slots,{slotId:'ghost',photoId:'p'}]});
+        check(unknown.blockingIssues[0].includes('ghost') && unknown.blockingIssues[0].includes('spread 1'), 'Unavailable slot error identifies the spread and slot');
+        check(unknown.unfilledSlots===0, 'Invalid extra bindings cannot make missing count negative');
+        const deleted=test({...base,slots:[...base.slots,{slotId:2,photoId:'p'}]});
+        check(!deleted.isReadyForPrint && deleted.blockingIssues[0].includes('unavailable'), 'Dangling assignment to a deleted slot remains blocked');
+        const malformed=test({...base,slotLayout:[{...frame,width:-1}]});
+        check(malformed.blockingIssues[0].includes('Invalid slot bounds'), 'Malformed slot geometry has a distinct actionable error');
+        const layers=test({...base,slotLayout:[...base.slotLayout,{id:'background',kind:'layer',hidden:true}]});
+        check(layers.isReadyForPrint && layers.totalSlots===2, 'Non-photo layer overrides do not add slots');
+    }
+
     console.info(`PASS ALB-090: All assertions passed (${assertions} assertions).`);
 }
 

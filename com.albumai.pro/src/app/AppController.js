@@ -1,4 +1,6 @@
-import { finalDesignPhotos } from "../services/PhotoBrowserModel";
+import { ensureTemplateCategoryFolders, matchingTemplateFiles, TEMPLATE_FOLDERS } from "../services/TemplateFolders";
+import { albumForOutput } from "../services/AlbumPhotoSelects";
+import { applyPhotoStoryOrder, finalDesignPhotos } from "../services/PhotoBrowserModel";
 import LibraryEngine from "../core/LibraryEngine";
 import SelectionEngine from "../core/SelectionEngine";
 import ProjectEngine from "../core/ProjectEngine";
@@ -171,7 +173,7 @@ export class AppController {
 
     }
 
-    async openProject(folder) {
+    async openProject(folder, {onProjectReady, onPhotoProgress} = {}) {
 
         const project = await this.projectService.openProject(folder);
 
@@ -185,15 +187,30 @@ export class AppController {
                     reason: "PROJECT_OPEN_PERSISTED_OBSERVATION",
                     persisted: true
                 });
+            onProjectReady?.(project);
             await this.revalidateProjectTemplates({ reason: "PROJECT_OPEN" });
 
             // Hydrate photo workspace from persisted photoSource if available
             try {
                 const sourceFolder = await this.photoWorkspace.resolveSourceFolder();
+                const localPhotos = project.workspace?.photos;
+                const options = {persistFolderReference: false, restoreCachedMetadata: true, onProgress: onPhotoProgress};
+                let restored = null;
                 if (sourceFolder) {
-                    await this.photoWorkspace.importPhotos(sourceFolder, {
-                        persistFolderReference: false
-                    });
+                    try {
+                        restored = await this.photoWorkspace.importPhotos(sourceFolder, options);
+                    } catch (error) {
+                        if (!localPhotos || sourceFolder === localPhotos) throw error;
+                        Logger.warn(`Saved photo source could not be read: ${error?.message}`);
+                    }
+                }
+                // A project copied to another volume can carry stale external folder tokens.
+                // Its own Photos folder is accessible through the current project picker grant.
+                if (!restored?.length && localPhotos && sourceFolder !== localPhotos &&
+                    (await localPhotos.getEntries()).some(entry => !entry.name.startsWith("."))) {
+                    restored = await this.photoWorkspace.importPhotos(localPhotos, options);
+                }
+                if (restored?.length) {
                     const current = this.project.getProject();
                     const repaired = remapAlbumPhotoReferences(
                         current?.metadata?.album,
@@ -621,6 +638,7 @@ export class AppController {
             previewKey: PsdPreviews.key(project?.metadata?.id,
                 sheets.find(sheet => sheet.id === validation.request.sheet.id), descriptor, this.getPhotos()),
             slots: validation.request.sheet.slots.map(slot => ({ ...slot })),
+            slotLayout: validation.request.sheet.slotLayout || [],
             typographyAssignments: validation.request.sheet.typographyAssignments.map(assignment => ({ ...assignment }))
         };
 
@@ -676,8 +694,45 @@ export class AppController {
         if (!descriptor) throw new Error("Select a registered template.");
         const reader = this.templateDocumentReader;
         this.templatePreviewRunning = true;
-        try { await reader.previewRegisteredTemplate(descriptor); }
+        try { return await reader.previewRegisteredTemplate(descriptor); }
         finally { this.templatePreviewRunning = false; }
+    }
+
+    async readAlbumExportTemplates(album, {onProgress} = {}) {
+        if (this.isAlbumSheetMutationLocked() || this.templatePreviewRunning) {
+            throw new Error("Wait for the current Photoshop operation to finish.");
+        }
+        const projectId = this.project.getProject()?.metadata?.id;
+        if (!projectId) throw new Error("Open an album project first.");
+        const registry = this.projectTemplateRegistry.getAll();
+        const templateIds = new Set((album?.sheets || []).map(sheet => sheet.templateId));
+        const templates = [];
+        this.templatePreviewRunning = true;
+        try {
+            const templateRecords = await this.templateDocumentReader.listTemplateRecords?.();
+            for (const id of templateIds) {
+                const entry = registry.find(item => item.id === id);
+                if (!entry) throw new Error("An album spread uses an unregistered PSD template.");
+                onProgress?.({completed: templates.length, total: templateIds.size,
+                    name: entry.fileName || entry.name});
+                let layout;
+                try {
+                    layout = await this.templateDocumentReader.previewRegisteredTemplate(
+                        entry, { capturePreview: false, templateRecords }
+                    );
+                } catch (error) {
+                    throw new Error(`${entry.fileName || entry.name}: ${error?.message || "Could not read photo slots."}`);
+                }
+                if (this.project.getProject()?.metadata?.id !== projectId) {
+                    throw new Error("The active project changed while reading templates.");
+                }
+                templates.push({ ...entry, smartObjects: layout.smartObjects, slotCount: layout.smartObjects.length,
+                    width: layout.width, height: layout.height });
+            }
+            return templates;
+        } finally {
+            this.templatePreviewRunning = false;
+        }
     }
 
     async executeAlbumBatchRenderRequest(request, onUpdate, options = {}) {
@@ -703,7 +758,7 @@ export class AppController {
         const candidate = request || this.currentAlbumBatchRenderRequest;
         const validation = validateAlbumBatchRenderRequest(candidate, {
             projectId: project?.metadata?.id ?? project?.metadata?.name ?? null,
-            album: project?.metadata?.album,
+            album: albumForOutput(project?.metadata?.album, options.exportOptions?.scope),
             registry: this.projectTemplateRegistry.getAll(),
             selectedPhotoIds: this.getDesignPhotos().map(photo => photo.id)
         });
@@ -827,12 +882,27 @@ export class AppController {
 
         const project = this.project.getProject();
         const projectId = project?.metadata?.id ?? project?.metadata?.name ?? "album-project";
-        const currentAlbum = album || project?.metadata?.album;
+        const currentAlbum = album || albumForOutput(project?.metadata?.album, exportOptions.scope);
+
+        await this.validateAndPersistTemplateRegistry({ reason: "ALBUM_EXPORT_PREFLIGHT" });
+        if (this.project.getProject() !== project &&
+            this.project.getProject()?.metadata?.id !== project?.metadata?.id) {
+            throw new Error("The active project changed while checking export templates.");
+        }
+        const registry = this.projectTemplateRegistry.getAll();
+        const usedTemplates = new Set((currentAlbum?.sheets || []).map(sheet => sheet.templateId));
+        const blockedTemplates = registry.filter(template =>
+            usedTemplates.has(template.id) && template.validationState !== TemplateRegistryValidationState.READY);
+        if (blockedTemplates.length) {
+            const names = blockedTemplates.map(template =>
+                `${template.fileReference || template.fileName} (${template.validationState.toLowerCase()})`);
+            throw new Error(`Check these PSDs before exporting: ${names.join(", ")}. Refresh Templates in Design and retry.`);
+        }
 
         const batchRequest = createAlbumBatchRenderRequest({
             projectId,
             album: currentAlbum,
-            registry: this.projectTemplateRegistry.getAll(),
+            registry,
             selectedPhotoIds: this.getDesignPhotos().map(photo => photo.id),
             options: exportOptions
         });
@@ -1736,7 +1806,7 @@ export class AppController {
         const successfulTemplateIds = previous?.successfulTemplateIds || [];
         const selectedPhotoOrder = previous?.selectedPhotoOrder?.length
             ? previous.selectedPhotoOrder
-            : (Array.isArray(selectedPhotoIds) && selectedPhotoIds.length
+            : (Array.isArray(selectedPhotoIds)
                 ? selectedPhotoIds.slice()
                 : this.photoWorkspace.getPhotos()
                 .filter(photo => photo?.selected)
@@ -1995,7 +2065,10 @@ export class AppController {
     }
 
     getDesignPhotos() {
-        return finalDesignPhotos(this.getPhotos(), this.getPhotoDecisions());
+        return finalDesignPhotos(
+            applyPhotoStoryOrder(this.getPhotos(), this.getPhotoStoryOrder()),
+            this.getPhotoDecisions()
+        );
     }
 
     selectedPhotoIds() {
@@ -2012,18 +2085,27 @@ export class AppController {
 
     }
 
+    getAlbumPhotoSelects() {
+        return this.photoWorkspace.getAlbumPhotoSelects();
+    }
+
+    saveAlbumPhotoSelects(slot, photoKey, projectId) {
+        return this.photoWorkspace.saveAlbumPhotoSelects(slot, photoKey, projectId);
+    }
+
     getPhotoStoryOrder() {
 
         return this.photoWorkspace.getPhotoStoryOrder();
 
     }
 
-    movePhotoInStoryOrder(sourcePhoto, targetPhoto, selectedPhotos = []) {
+    movePhotoInStoryOrder(sourcePhoto, targetPhoto, selectedPhotos = [], position = "before") {
 
         return this.photoWorkspace.updatePhotoStoryOrder(
             sourcePhoto,
             targetPhoto,
-            selectedPhotos
+            selectedPhotos,
+            position
         );
 
     }
@@ -2231,7 +2313,7 @@ export class AppController {
         if (!this.project.getProject()) {
             throw new Error("Open a project before validating templates.");
         }
-        const discover = ["PROJECT_OPEN", "USER_REVALIDATE", "EXPLICIT_REVALIDATE"].includes(reason);
+        const discover = ["USER_REVALIDATE", "EXPLICIT_REVALIDATE"].includes(reason);
         if (!discover) return this.validateAndPersistTemplateRegistry({
             reason: this.safeTemplateRegistryPreflightReason(reason)
         });
@@ -2242,16 +2324,35 @@ export class AppController {
         const rollback = this.captureTemplateRegistryTransaction();
         const discoveryErrors = [];
         try {
-            const files = await this.templateDocumentReader.listTemplates();
-            for (const file of files) {
-                if (this.projectTemplateRegistry.getAll().some(item => item.fileName === file.name)) continue;
+            await ensureTemplateCategoryFolders(this.templateDocumentReader.getTemplatesFolder());
+            const records = (await this.templateDocumentReader.listTemplateRecords()).map(item => ({
+                ...item, name: item.file.name, nativePath: item.file.nativePath
+            }));
+            const alreadyLinked = new Set();
+            const entries = this.projectTemplateRegistry.getAll();
+            const claimedPaths = new Set(entries.map(entry => entry.fileReference));
+            const linked = entries.map(entry => {
+                const matches = matchingTemplateFiles(records, entry);
+                if (matches.length !== 1) {
+                    if (matches.length > 1) matches.forEach(item => alreadyLinked.add(item.reference));
+                    return entry;
+                }
+                const reference = matches[0].reference;
+                alreadyLinked.add(reference);
+                if (reference === entry.fileReference || claimedPaths.has(reference)) return entry;
+                claimedPaths.add(reference);
+                return { ...entry, fileReference: reference };
+            });
+            this.projectTemplateRegistry.restore(linked);
+            for (const { file, reference } of records) {
+                if (alreadyLinked.has(reference)) continue;
                 try {
                     const analysis = await this.templateDocumentReader.previewRegisteredTemplate(
-                        {fileName: file.name, fileReference: file.name}, {capturePreview: false});
-                    this.projectTemplateRegistry.add(file, undefined, {smartObjects: analysis.smartObjects});
+                        { fileName: file.name, fileReference: reference }, { capturePreview: false });
+                    this.projectTemplateRegistry.add(file, undefined, { smartObjects: analysis.smartObjects, fileReference: reference });
                 } catch (error) {
-                    discoveryErrors.push(file.name);
-                    Logger.warn(`Template scan failed: ${file.name}: ${error?.message}`);
+                    discoveryErrors.push(reference);
+                    Logger.warn(`Template scan failed: ${reference}: ${error?.message}`);
                 }
             }
             const result = await this.validateAndPersistTemplateRegistry({
@@ -2285,78 +2386,60 @@ export class AppController {
         }
     }
 
-    async addCurrentPsdToProject(file) {
+    async addCurrentPsdToProject(file, category = "main") {
         if (this.isAlbumSheetMutationLocked() || this.registryMutationInProgress) {
             throw new Error("Template registry is currently unavailable.");
+        }
+        if (!Object.prototype.hasOwnProperty.call(TEMPLATE_FOLDERS, category)) {
+            throw new Error("Choose a template folder.");
         }
         this.registryMutationInProgress = true;
         const rollback = this.captureTemplateRegistryTransaction();
         try {
-            const docManager = this.replacementStepExecutor?.documentManager ||
-                this.templateDocumentReader?.documentManager;
-            const liveActiveDoc = this.getActivePhotoshopDocument();
-            const targetFile = file || liveActiveDoc;
-            if (!targetFile) {
-                throw new Error("No PSD file or active Photoshop document is available to register.");
+            const source = file || this.getActivePhotoshopDocument();
+            const name = source?.name || source?.title;
+            if (!/\.psd$/i.test(name || "")) throw new Error("Open or select a PSD first.");
+            const folders = await ensureTemplateCategoryFolders(this.templateDocumentReader.getTemplatesFolder());
+            const folder = folders[category];
+            const reference = `${TEMPLATE_FOLDERS[category]}/${name}`;
+            const existing = (await folder.getEntries()).find(entry => entry.name.toLowerCase() === name.toLowerCase());
+            const sameFile = existing && source.isFile && source.nativePath && existing.nativePath === source.nativePath;
+            if (existing && !sameFile) throw new Error(`${reference} already exists. Rename the PSD before saving another copy.`);
+            if (this.projectTemplateRegistry.getAll().some(entry => entry.fileReference === reference)) {
+                throw new Error("That PSD is already registered in this folder.");
             }
-            const activeDoc = docManager?.sync?.() || docManager?.active;
-            const layerManager = this.replacementStepExecutor?.layerManager;
-            let detectedSmartObjects = [];
-            if (layerManager && activeDoc && (activeDoc.title === targetFile.name || activeDoc.name === targetFile.name || activeDoc.id === targetFile.id)) {
-                try {
-                    layerManager.scan(activeDoc);
-                    detectedSmartObjects = layerManager.smartObjects().map(l => ({
-                        layerId: l.id,
-                        layerName: l.name || ""
-                    }));
-                } catch (_) {}
-            }
-            if (detectedSmartObjects.length === 0 && this.templateDocumentReader && typeof this.templateDocumentReader.read === "function") {
-                try {
-                    const readResult = await this.templateDocumentReader.read(targetFile);
-                    if (Array.isArray(readResult?.smartObjects) && readResult.smartObjects.length > 0) {
-                        detectedSmartObjects = readResult.smartObjects.map(l => ({
-                            layerId: l.layerId ?? l.id,
-                            layerName: l.layerName ?? l.name ?? ""
-                        }));
-                    }
-                } catch (readErr) {
-                    Logger.warn(`Could not read PSD template smart objects: ${readErr?.message}`);
+            let target = existing;
+            let createdEmpty = false;
+            try {
+                if (!target && source.isFile && typeof source.copyTo === "function") {
+                    target = await source.copyTo(folder, { overwrite: false });
+                } else if (!target) {
+                    const manager = this.replacementStepExecutor?.documentManager || this.templateDocumentReader.documentManager;
+                    const active = manager?.byId(source.id);
+                    if (!active) throw new Error("Open the PSD in Photoshop before saving a copy.");
+                    target = await folder.createFile(name, { overwrite: false });
+                    createdEmpty = true;
+                    await manager.save(active, target);
+                    createdEmpty = false;
                 }
+            } catch (error) {
+                if (createdEmpty) await target.delete().catch(() => {});
+                throw error;
             }
-            const descriptor = this.projectTemplateRegistry.add(targetFile, undefined, {
-                smartObjects: detectedSmartObjects
+            const analysis = await this.templateDocumentReader.previewRegisteredTemplate(
+                { fileName: name, fileReference: reference }, { capturePreview: false });
+            const descriptor = this.projectTemplateRegistry.add(target, undefined, {
+                fileReference: reference, smartObjects: analysis.smartObjects
             });
-
-            // If the PSD is currently active in Photoshop and not yet in the project's workspace templates folder,
-            // save a copy into the workspace templates folder so preflight and execution have durable access.
-            const project = this.project.getProject();
-            const templatesFolder = project?.workspace?.templates;
-            if (templatesFolder && typeof templatesFolder.getEntries === "function" && typeof templatesFolder.createFile === "function") {
-                try {
-                    const entries = await templatesFolder.getEntries();
-                    const alreadyInWorkspace = entries.some(e => e.name === descriptor.fileName);
-                    if (!alreadyInWorkspace) {
-                        const docManager = this.replacementStepExecutor?.documentManager;
-                        const activeDoc = docManager?.sync() || docManager?.active;
-                        if (activeDoc && (activeDoc.title === descriptor.fileName || activeDoc.name === descriptor.fileName)) {
-                            const targetEntry = await templatesFolder.createFile(descriptor.fileName, { overwrite: true });
-                            if (targetEntry && typeof docManager.save === "function") {
-                                await docManager.save(activeDoc, targetEntry);
-                            }
-                        }
-                    }
-                } catch (copyError) {
-                    Logger.warn(`Could not copy active PSD to project templates: ${copyError?.message}`);
-                }
-            }
-
             const result = await this.validateAndPersistTemplateRegistry({
                 reason: "TEMPLATE_REGISTRY_ADD",
                 rollback
             });
             if (!result.persisted) throw this.templateRegistryPersistenceError(result);
             return descriptor;
+        } catch (error) {
+            this.restoreTemplateRegistryTransaction(rollback);
+            throw error;
         } finally {
             this.registryMutationInProgress = false;
         }
@@ -2393,7 +2476,9 @@ export class AppController {
             if (!folder || typeof folder.getEntries !== "function") {
                 workspaceAccessError = true;
             } else {
-                workspaceTemplates = await folder.getEntries();
+                workspaceTemplates = (await this.templateDocumentReader.listTemplateRecords()).map(({ file, reference }) => ({
+                    name: file.name, nativePath: file.nativePath, isFile: file.isFile, relativeReference: reference
+                }));
             }
         } catch (_error) {
             workspaceAccessError = true;

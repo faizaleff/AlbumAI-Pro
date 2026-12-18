@@ -1,3 +1,5 @@
+import { arrangeCompleteSpreads } from "../src/services/PhotoAutoFlowEngine";
+import { splitAlbumSpreadPhotos } from "../src/services/AlbumPhotoSelects";
 import {EventDescription} from "../src/components/EventManager";
 import softwareRenderer from "../src/services/SoftwareJpegRenderer";
 import decodeJpegPreview from "jpeg-js/lib/decoder";
@@ -15,7 +17,7 @@ import fs from "fs";
 import path from "path";
 import React from "react";
 import useReviewRendering from "../src/components/useReviewRendering";
-import { eventWorkspace, editEvent } from "../src/services/EventWorkspace";
+import { eventWorkspace, editEvent, orderAlbumPhotosByEvent, applyWeddingEventOrder, WEDDING_EVENT_ORDER, eventStartRange, planAlbumSpreadsByEvent } from "../src/services/EventWorkspace";
 import ThumbnailService from "../src/services/ThumbnailService";
 import SoftwareJpegRenderer from "../src/services/SoftwareJpegRenderer";
 import { reviewPointer, reviewZoomStep } from "../src/components/PhotoPreviewModel";
@@ -36,6 +38,7 @@ import {
     normalizePhotoEventChapters,
     photoDecisionKey,
     normalizePhotoStoryOrder,
+    sortAlbumStoryOrder,
     queryPhotoBrowser,
     updatePhotoDecision
 } from "../src/services/PhotoBrowserModel";
@@ -406,6 +409,96 @@ function fixture({
 }
 
 async function run() {
+    await test("prepares editable wedding categories and saves sorting within event scope", () => {
+        const photos = [
+            {id:"b", name:"B", dateTaken:"2026-03-12T14:00:00Z"},
+            {id:"outside", name:"Outside"},
+            {id:"a", name:"A", dateTaken:"2026-03-12T09:00:00Z"}
+        ];
+        const key = photo => photoDecisionKey(photo);
+        const events = applyWeddingEventOrder({items:[
+            {chapterId:"chapter-1", name:"Wedding Ceremony", photoKeys:[key(photos[0])]},
+            {chapterId:"chapter-2", name:"Bride Getting Ready", photoKeys:[key(photos[2])]}
+        ]}, true);
+        assert.deepEqual(events.items.map(item => item.name), WEDDING_EVENT_ORDER);
+        assert.deepEqual(applyWeddingEventOrder(events, true), events);
+        const emptyGroom = events.items[0].chapterId;
+        const moved = editEvent(events, "move", emptyGroom, [key(photos[2])]);
+        assert.deepEqual(moved.items.find(item => item.chapterId === emptyGroom).photoKeys, [key(photos[2])]);
+        const sorted = sortAlbumStoryOrder({}, photos, [[photos[0], photos[2]]], {field:"taken", direction:"asc"});
+        assert.deepEqual(sorted.items, [key(photos[2]),key(photos[1]),key(photos[0])]);
+    });
+    await test("sequences events while retaining photo order and separating explicit portraits", () => {
+        const photos = ["b2", "a2", "b1", "loose", "a1"].map(id => ({id}));
+        const keys = new Map(photos.map(photo => [photo.id, photoDecisionKey(photo)]));
+        const events = {items:[
+            {chapterId:"chapter-1", name:"First", photoKeys:[keys.get("a1"), keys.get("a2")]},
+            {chapterId:"chapter-2", name:"Second", photoKeys:[keys.get("b1"), keys.get("b2")]}
+        ]};
+        const ordered = orderAlbumPhotosByEvent(photos, editEvent(events, "up", "chapter-2"));
+        assert.deepEqual(ordered.map(photo => photo.id), ["b2","b1","a2","a1","loose"]);
+        const {main, portraits} = splitAlbumSpreadPhotos(ordered, new Set([keys.get("b2"), keys.get("a1")]));
+        assert.deepEqual(main.map(photo => photo.id), ["b1","a2","loose"]);
+        assert.deepEqual(portraits.map(photo => photo.id), ["b2","a1"]);
+    });
+    await test("starts an event up to the next marker and keeps removed photos unassigned", () => {
+        const photos = ["a", "b", "c", "d", "e", "f"].map(id => ({id}));
+        const key = photoDecisionKey;
+        const preset = applyWeddingEventOrder({items: []}, true);
+        assert.equal(preset.items.length, 12);
+        const group = [{label:"Old automatic grouping", photoIds:photos.map(photo => photo.id)}];
+        let events = eventWorkspace(preset, photos, group);
+        assert.equal(events.items.at(-1).name, "Unassigned");
+        const first = events.items[0].chapterId;
+        const second = events.items[1].chapterId;
+        events = editEvent(events, "start", second, eventStartRange(photos, events, photos[3], second).map(key));
+        events = editEvent(events, "start", first, eventStartRange(photos, events, photos[0], first).map(key));
+        assert.deepEqual(events.items[0].photoKeys, photos.slice(0, 3).map(key));
+        assert.equal(events.items[1].startPhotoKey, key(photos[3]));
+        assert.deepEqual(eventStartRange(photos, events, photos[3], first), []);
+        assert.equal(eventWorkspace(events, photos, group).items[0].startPhotoKey, key(photos[0]));
+        events = editEvent(events, "start", first, eventStartRange(photos, events, photos[1], first).map(key));
+        assert.deepEqual(events.items.find(item => item.name === "Unassigned").photoKeys, [key(photos[0])]);
+        assert.deepEqual(events.items[0].photoKeys, photos.slice(1, 3).map(key));
+        events = editEvent(events, "remove", first, [], "");
+        events = eventWorkspace(events, photos, group);
+        assert(!events.items.some(item => item.chapterId === first));
+        assert.deepEqual(events.items.find(item => item.name === "Unassigned").photoKeys, photos.slice(0, 3).map(key));
+        assert.equal(events.weddingPreset, true);
+    });
+    await test("applies wedding AI suggestions to chosen events without adding or reordering events", () => {
+        const photos = ["a", "b", "c"].map(id => ({id}));
+        const preset = applyWeddingEventOrder({items: []}, true);
+        const keys = photos.map(photoDecisionKey);
+        const current = editEvent(preset, "move", preset.items[0].chapterId, keys);
+        const destination = current.items[1].chapterId;
+        const proposal = {sourcePhotoKeys:keys, groups:[
+            {id:"one",label:"1. Family & Guests",photoKeys:[keys[0]]},
+            {id:"two",label:"2. Family & Guests",photoKeys:[keys[1]]}
+        ]};
+        assert.throws(() => applyPhotoEventProposals(current, photos, proposal, ["one"]), /Choose an existing event/);
+        const result = applyPhotoEventProposals(current, photos, proposal, ["one","two"], {one:destination,two:destination});
+        assert.deepEqual(result.items.map(item => item.chapterId), current.items.map(item => item.chapterId));
+        assert.deepEqual(result.items[1].photoKeys, keys.slice(0,2));
+        assert.deepEqual(result.items[0].photoKeys, keys.slice(2));
+    });
+    await test("Auto Arrange plans full spreads within each event in sidebar order", () => {
+        const photos = ["a1","b1","a2","b2","b3","b4"].map(id => ({id}));
+        const keys = ids => ids.map(id => photoDecisionKey({id}));
+        const events = {items:[
+            {chapterId:"chapter-1", name:"First", photoKeys:keys(["a1","a2"])},
+            {chapterId:"chapter-2", name:"Second", photoKeys:keys(["b1","b2","b3","b4"])}
+        ]};
+        const template = {id:"two", width:200, height:100, smartObjects:[
+            {layerId:1, bounds:{left:0, right:100, top:0, bottom:100}},
+            {layerId:2, bounds:{left:100, right:200, top:0, bottom:100}}
+        ]};
+        const ordered = editEvent(events, "up", "chapter-2");
+        const sheets = planAlbumSpreadsByEvent(photos, ordered, eventPhotos =>
+            arrangeCompleteSpreads(eventPhotos, [template], new Set()));
+        assert.deepEqual(sheets.map(sheet => sheet.slots.map(slot => slot.photoId)),
+            [["b1","b2"],["b3","b4"],["a1","a2"]]);
+    });
     await test("online Events requires consent, sends only previews and respects context links", async () => {
         const photos=[1,2].map(id=>({id:String(id),name:`private-${id}.jpg`,file:{nativePath:`/private/${id}.jpg`},metadata:{dateTaken:1700000000000+id*1000}}));
         const calls=[];
@@ -826,9 +919,9 @@ async function run() {
         assert.notStrictEqual(getThumbnailCacheKey(photo, "review-1920"), getThumbnailCacheKey(photo, "review-6000"));
     });
 
-    await test("isolates Space preview in a frameless dimmed popup with no internal scrollbar", async () => {
-        assert.deepStrictEqual(previewPanelSize(918, 720), { width: 870, height: 672 });
-        assert.deepStrictEqual(previewPanelSize(2000, 1200), { width: 1120, height: 720 });
+    await test("isolates Space preview in a compact frameless popup", async () => {
+        assert.deepStrictEqual(previewPanelSize(918, 720), { width: 886, height: 620 });
+        assert.deepStrictEqual(previewPanelSize(2000, 1200), { width: 960, height: 620 });
         assert.deepStrictEqual(previewPanelSize(30, 30), { width: 1, height: 1 });
         const source = fs.readFileSync(path.join(process.cwd(), "src/components/PhotoReviewPreview.jsx"), "utf8");
         const styles = fs.readFileSync(path.join(process.cwd(), "src/styles.css"), "utf8");

@@ -1,3 +1,4 @@
+import UxpDropdown from "./UxpDropdown";
 import React, {useLayoutEffect, useRef, useState} from "react";
 import {createPortal} from "react-dom";
 import SidebarButton from "./SidebarButton";
@@ -14,8 +15,9 @@ export function bindEventEditorLock(doc, focus) {
     return () => types.forEach(type => doc.removeEventListener(type, guard, true));
 }
 
-export default function EventNameEditor({initialName = "", creating = false, position, inline = false, compact = false, onSave, onCancel, onEditingChange}) {
+export default function EventNameEditor({initialName = "", creating = false, position, inline = false, compact = false, templateGroupOptions, onSave, onCancel, onEditingChange}) {
     const [name, setName] = useState(initialName);
+    const [templateGroup, setTemplateGroup] = useState("");
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const input = useRef(null), saving = useRef(false), panel = useRef(null);
@@ -45,7 +47,7 @@ export default function EventNameEditor({initialName = "", creating = false, pos
     const save = async () => {
         if (saving.current || !name.trim()) return;
         saving.current = true; setBusy(true); setError("");
-        try { await onSave(name.trim()); }
+        try { await onSave(name.trim(), templateGroup); }
         catch (_) { setError("Could not save. Please retry."); }
         finally { saving.current = false; setBusy(false); }
     };
@@ -57,7 +59,7 @@ export default function EventNameEditor({initialName = "", creating = false, pos
                 if (event.key === "Escape") {event.preventDefault(); cancel();}
                 if (event.key === "Enter" && event.target === input.current && !event.repeat && !event.isComposing) {event.preventDefault(); save();}
                 if (event.key === "Tab") {
-                    const nodes = Array.from(panel.current.querySelectorAll('input, [role="button"]')).filter(node => !node.disabled && node.getAttribute("aria-disabled") !== "true");
+                    const nodes = Array.from(panel.current.querySelectorAll('input, sp-picker, [role="button"]')).filter(node => !node.disabled && node.getAttribute("aria-disabled") !== "true");
                     if (!nodes.length) {event.preventDefault(); return;}
                     const next = (nodes.indexOf(event.target) + (event.shiftKey ? -1 : 1) + nodes.length) % nodes.length;
                     event.preventDefault(); focusWithoutMovingLibrary(nodes[next]);
@@ -65,6 +67,8 @@ export default function EventNameEditor({initialName = "", creating = false, pos
             }}>
             {!compact && <strong>{creating ? "New event" : "Rename event"}</strong>}
             <input id="photo-event-name" ref={input} aria-label="Event name" disabled={busy} value={name} placeholder="Enter event name" onChange={event => setName(event.target.value)} />
+            {templateGroupOptions && <UxpDropdown ariaLabel="Event template group" value={templateGroup}
+                disabled={busy} options={templateGroupOptions} onValueChange={setTemplateGroup} />}
             {error && <small role="alert">{error}</small>}
             <div className="photo-event-name-actions">
                 <SidebarButton disabled={busy} onClick={cancel}>Cancel</SidebarButton>

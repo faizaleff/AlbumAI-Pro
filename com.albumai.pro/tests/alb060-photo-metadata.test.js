@@ -1,6 +1,6 @@
 import assert from "assert";
 import jpeg from "jpeg-js";
-import { rgbaPng, previewPixelBlob } from "../src/utils/PreviewPixels";
+import { rgbaPng, previewPixelBlob, previewBase64 } from "../src/utils/PreviewPixels";
 import ImageSourceCapabilityService from "../src/services/ImageSourceCapabilityService";
 import { detectCameras, getCameraKey } from "../src/services/PhotoGroupingEngine";
 
@@ -210,6 +210,11 @@ async function run() {
         const pixels = new Uint8Array([255, 32, 64, 255, 0, 128, 255, 255]);
         const png = new Uint8Array(await (await rgbaPng(pixels, 2, 1)).arrayBuffer());
         assert.deepStrictEqual([...png.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+        for (const length of [0, 1, 2, 3, 12287, 12288, 12289, 24578]) {
+            const bytes = Uint8Array.from({length}, (_, i) => i % 256);
+            assert.strictEqual(previewBase64(bytes), Buffer.from(bytes).toString("base64"));
+        }
+        assert.strictEqual(previewBase64(png), Buffer.from(png).toString("base64"));
         const view = new DataView(png.buffer);
         const compressed = [];
         for (let offset = 8; offset < png.length;) {
@@ -366,38 +371,42 @@ async function run() {
     });
 
     await test("reuses complete revision-matched metadata and reinspects changed files", async () => {
-        let reads = 0, cached;
+        let reads = 0, writes = 0, cached;
         const state = serviceFixture({
             readBinary: async () => { reads++; return jpegFixture(); },
             inspectMetadata: () => ({width: 100, height: 50, cameraMake: "Sony", cameraModel: "Test", lensModel: "Lens", iso: 200})
         });
         state.service.projectEngine.getProject = () => ({workspace:{cache:{metadata:{
             getEntry: async () => ({read: async () => cached}),
-            createFile: async () => ({write: async text => { cached = text; }})
+            createFile: async () => ({write: async text => { writes++; cached = text; }})
         }}}});
         const photo = modified => ({id: "same-file", extension: "jpg", fileSize: 100, modified});
         await state.service.extractMetadata([photo(1)], 0);
         assert.strictEqual(reads, 1);
         const warm = photo(1);
+        const refreshesBeforeReopen = state.refreshes();
         await state.service.extractMetadata([warm], 0);
+        assert.strictEqual(state.refreshes(), refreshesBeforeReopen, "warm metadata should not start a progress cycle");
         assert.strictEqual(reads, 1, "reopening must avoid reading unchanged source JPEGs");
+        assert.strictEqual(writes, 1, "reopening must not rewrite a complete cache");
         assert.strictEqual(warm.cameraModel, "Test");
         assert.strictEqual(warm.iso, 200);
         assert.strictEqual(warm.lensModel, "Lens");
         await state.service.extractMetadata([photo(2)], 0);
         assert.strictEqual(reads, 2, "modified source invalidates cached facts");
+        assert.strictEqual(writes, 2, "changed source metadata is persisted once");
         cached = JSON.stringify({photos: JSON.parse(cached).photos});
         await state.service.extractMetadata([photo(2)], 0);
         assert.strictEqual(reads, 3, "legacy caches need a complete inspection");
     });
 
-    await test("reports settled failures and releases refinement priority after metadata", async () => {
+    await test("reports settled failures while leaving visible thumbnails ahead of metadata", async () => {
         const state = serviceFixture({readBinary: async () => { throw new Error("unreadable"); }, inspectMetadata: () => null});
-        let resumed = 0, held = 0;
-        state.service.metadataScheduler.holdRefinements = () => {held++; return () => resumed++;};
+        let held = 0;
+        state.service.metadataScheduler.holdRefinements = () => {held++; return () => {};};
         const request = state.service.metadataScheduler.request;
         state.service.metadataScheduler.request = (key, start, options) => {
-            assert.strictEqual(options.priority, 1, "metadata must run ahead of full thumbnail refinement");
+            assert.strictEqual(options.priority, 2, "visible thumbnail work must run ahead of metadata");
             return request(key, start, options);
         };
         const photo = {id: "broken", extension:"jpg"};
@@ -407,7 +416,7 @@ async function run() {
         assert.strictEqual(state.service.metadataStatus.failed, 1);
         assert.strictEqual(photo.metadataLoaded, undefined);
         assert.strictEqual(photo.metadataReadFailed, true);
-        assert.strictEqual(held, 1); assert.strictEqual(resumed, 1);
+        assert.strictEqual(held, 0, "metadata must not hold the thumbnail queue");
     });
 
     await test("keeps large list and icon libraries inside bounded windows", async () => {

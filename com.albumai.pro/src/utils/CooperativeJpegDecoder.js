@@ -1200,7 +1200,8 @@ var tail = Promise.resolve();
 function decode(bytes, options = {}) {
   const run = async () => {
     const iterator = decodeSteps(bytes, options);
-    let deadline = Date.now() + 8;
+    const workSliceMs = options.workSliceMs || 8;
+    let deadline = Date.now() + workSliceMs;
     try {
       while (true) {
         options.checkCancelled?.();
@@ -1208,7 +1209,7 @@ function decode(bytes, options = {}) {
         if (step.done) return step.value;
         if (Date.now() >= deadline) {
           await new Promise(resolve => setTimeout(resolve, 0));
-          deadline = Date.now() + 8;
+          deadline = Date.now() + workSliceMs;
         }
       }
     } finally {

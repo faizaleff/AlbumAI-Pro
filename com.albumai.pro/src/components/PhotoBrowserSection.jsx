@@ -8,26 +8,25 @@ import React, {
 } from "react";
 import { createPortal } from "react-dom";
 
+import PhotoSequence from "./PhotoSequence";
 import ThumbnailGrid from "./ThumbnailGrid";
-import ThumbnailZoom from "./ThumbnailZoom";
+import ThumbnailZoom, {useThumbnailZoomMotion} from "./ThumbnailZoom";
 import {bindLibraryScrollbarVisibility} from "./LibraryScrollbars";
 import {focusWithoutMovingLibrary, suspendLibraryReviewScrollbars} from "./PopupScrollbars";
 import UxpDropdown from "./UxpDropdown";
 import LibraryToolbar, {ToolbarIcon} from "./LibraryToolbar";
 import SidebarButton from "./SidebarButton";
-import EventManager from "./EventManager";
 import AutoEventsDialog from "./AutoEventsDialog";
 import {applyPhotoEventProposals} from "../services/PhotoAutoEvents";
-import PhotoContextMenu from "./PhotoContextMenu";
-import { bindLibraryDrag, libraryDragPhotos } from "./LibraryDrag";
-import ThumbnailService from "../services/ThumbnailService";
-import { eventWorkspace, editEvent } from "../services/EventWorkspace";
+import PhotoContextMenu, {photoContextPosition} from "./PhotoContextMenu";
+import { libraryDragPhotos } from "./LibraryDrag";
+import { eventWorkspace, editEvent, applyWeddingPresetEvents } from "../services/EventWorkspace";
 import { blocksPhotoReviewKeys, photoReviewKey, bindPhotoReviewKeys, bindPhotoReviewPointerFocus } from "./PhotoReviewKeyboard";
 import PhotoBrowserPerformance from "../services/PhotoBrowserPerformance";
 import PhotoImage from "./PhotoImage";
 import PhotoReviewPreview from "./PhotoReviewPreview";
 import useReviewRendering from "./useReviewRendering";
-import { reviewPointer, zoomPreviewAt, reviewZoomStep, previewSessionPhotos, reviewPreviewGate, previewGeometry, previewImagePlacement, clampPreviewPan } from "./PhotoPreviewModel";
+import { reviewPointer, zoomPreviewAt, reviewZoomStep, previewSessionPhotos, previewGeometry, previewImagePlacement, clampPreviewPan } from "./PhotoPreviewModel";
 import PhotoLibraryHistory, {
     PhotoLibraryHistoryKind
 } from "../services/PhotoLibraryHistory";
@@ -92,13 +91,11 @@ const PHOTO_SORT_OPTIONS = Object.freeze([
     Object.freeze({ value: "taken", label: "Capture Time" }),
     Object.freeze({ value: "rating", label: "Rating" }),
     Object.freeze({ value: "camera", label: "Camera" }),
-    Object.freeze({ value: "event", label: "Event" }),
     Object.freeze({ value: "type", label: "Photo Type" })
 ]);
 
 const PHOTO_GROUP_OPTIONS = Object.freeze([
     Object.freeze({ value: "none", label: "None" }),
-    Object.freeze({ value: "event", label: "Events" }),
     Object.freeze({ value: "camera", label: "Cameras" }),
     Object.freeze({ value: "rating", label: "Ratings" }),
     Object.freeze({ value: "favorite", label: "Favorites" }),
@@ -125,6 +122,8 @@ function formatPhotoDate(value) {
 }
 
 function PhotoBrowserSection({
+    arrangeAlbumOpen = false,
+    eventToReview,
     photos,
     onPhotoClick,
     projectId,
@@ -153,6 +152,8 @@ function PhotoBrowserSection({
         ? onChangePhotoFolder
         : onOpenFolder;
 
+    const libraryOpen = !arrangeAlbumOpen;
+
     const [viewMode, setViewMode] = useState("icons");
     const [groupMode, setGroupMode] = useState("none");
     const [selectedCount, setSelectedCount] = useState(
@@ -161,6 +162,8 @@ function PhotoBrowserSection({
     const [selectedPhotoIds, setSelectedPhotoIds] = useState(
         () => new Set(App.selection.selectedIds())
     );
+    const previewOpenRef = useRef(false);
+    const arrangePreviewSelection = useRef(null);
     const [isPreviewOpen, setIsPreviewOpen] = useState(false);
     const [previewIndex, setPreviewIndex] = useState(0);
     const [previewSession, setPreviewSession] = useState(null);
@@ -174,6 +177,7 @@ function PhotoBrowserSection({
     const [inspectorTab, setInspectorTab] = useState("preview");
     const [inspectorInfoTab, setInspectorInfoTab] = useState("metadata");
     const [collapsedLibrarySections, setCollapsedLibrarySections] = useState(new Set());
+    const [storyOrderHistoryRevision, setStoryOrderHistoryRevision] = useState(0);
     const [historyRevision, setHistoryRevision] = useState(0);
     const previewStageRef = useRef(null);
     const selectedPhotoIdsRef = useRef(selectedPhotoIds);
@@ -217,9 +221,10 @@ function PhotoBrowserSection({
         const metadata = App.project.getProject()?.metadata || {};
         const saved = metadata.photoBrowserPreferences;
         const legacySort = metadata.photoBrowserSort;
+        const sort = saved?.sort || legacySort;
         return normalizePhotoBrowserPreferences({
             ...saved,
-            sort: saved?.sort || legacySort
+            sort: sort?.field === "event" ? {...sort, field: "name"} : sort
         });
     };
     const [preferences, setPreferences] = useState(readSavedPreferences);
@@ -231,14 +236,10 @@ function PhotoBrowserSection({
     );
     const [autoEventsOpen, setAutoEventsOpen] = useState(false);
     useEffect(() => {setAutoEventsOpen(false);}, [projectId]);
-    const [manageEvents, setManageEvents] = useState(false);
     const eventSaving = useRef(false);
     const eventEditing = useRef(false);
-    const newEventPhotos = useRef([]);
-    const onEventEditingChange = useCallback(active => { eventEditing.current = active; }, []);
     const [eventBusy, setEventBusy] = useState(false);
     const libraryDragRoot = useRef(null);
-    const libraryDragOptions = useRef(null);
     useLayoutEffect(() => bindLibraryScrollbarVisibility(libraryDragRoot.current), [projectId]);
     const [eventNotice, setEventNotice] = useState("");
     useEffect(() => {
@@ -255,12 +256,9 @@ function PhotoBrowserSection({
     const [duplicateBusy, setDuplicateBusy] = useState(false);
     const [duplicateError, setDuplicateError] = useState(null);
     const [cullingFilter, setCullingFilter] = useState(CullingFilterMode.ALL);
-    const [selectedEventIds, setSelectedEventIds] = useState(new Set());
-    const [selectedChapterIds, setSelectedChapterIds] = useState(new Set());
     const [selectedCameraKeys, setSelectedCameraKeys] = useState(new Set());
     const [selectedPhotoKindKeys, setSelectedPhotoKindKeys] = useState(new Set());
     const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
-    const [showShortcuts, setShowShortcuts] = useState(false);
     const [contextMenu, setContextMenu] = useState(null);
     const contextMenuRef = useRef(null);
     useLayoutEffect(() => {
@@ -278,12 +276,8 @@ function PhotoBrowserSection({
             App.selection.select(photo);
         }
         if (photo) onFocusPhoto?.(photo.id);
-        const bounds = document.body.getBoundingClientRect();
-        const menuHeight = Math.min(300, Math.max(60, bounds.height - 20));
         setContextMenu({
-            x: Math.max(bounds.left + 10, Math.min(event.clientX || 120, bounds.right - 246)),
-            y: Math.max(bounds.top + 10, Math.min(event.clientY || 120, bounds.bottom - menuHeight - 10)),
-            maxHeight: menuHeight,
+            ...photoContextPosition(event),
             photo,
             kind: photo ? "photos" : "background",
             photos: photo ? libraryDragPhotos(photos, App.selection.selectedIds(), photo.id) : []
@@ -298,10 +292,6 @@ function PhotoBrowserSection({
         return groupPhotosByEvent(photos);
     }, [photoGroupingRevision, photos]);
     const eventChapters = useMemo(() => eventWorkspace(savedEvents, photos, automaticEvents), [savedEvents, photos, automaticEvents]);
-    const smartEvents = useMemo(() => eventChapters.items.filter(item => item.photoKeys.length).map(item => ({
-        eventId: item.chapterId, label: item.name, count: item.photoKeys.length,
-        photoIds: photos.filter(photo => item.photoKeys.includes(photoDecisionKey(photo))).map(photo => photo.id)
-    })), [eventChapters, photos]);
     const eventsReady = photos.every(photo => !/^(jpg|jpeg)$/i.test(photo.extension) ||
         (photo.metadataLoaded && photo.cameraMetadataLoaded) || photo.metadataReadFailed);
 
@@ -380,22 +370,10 @@ function PhotoBrowserSection({
     );
     const visiblePhotos = useMemo(() => {
         let result = culledPhotos;
-        if (selectedEventIds.size) {
-            const allowed = new Set(smartEvents
-                .filter(event => selectedEventIds.has(event.eventId))
-                .flatMap(event => event.photoIds));
-            result = result.filter(photo => allowed.has(photo.id));
-        }
         if (selectedCameraKeys.size) {
             result = result.filter(photo =>
                 selectedCameraKeys.has(getCameraKey(photo))
             );
-        }
-        if (selectedChapterIds.size) {
-            const allowedKeys = new Set(eventChapters.items
-                .filter(chapter => selectedChapterIds.has(chapter.chapterId))
-                .flatMap(chapter => chapter.photoKeys));
-            result = result.filter(photo => allowedKeys.has(photoDecisionKey(photo)));
         }
         if (selectedPhotoKindKeys.size) {
             result = result.filter(photo =>
@@ -409,11 +387,7 @@ function PhotoBrowserSection({
             );
         }
         if (groupMode !== "none") {
-            const eventByPhoto = new Map(smartEvents.flatMap(event =>
-                event.photoIds.map(id => [id, event.label])
-            ));
             const groupValue = photo => {
-                if (groupMode === "event") return eventByPhoto.get(photo.id) || "";
                 if (groupMode === "camera") return cameraIdentityForPhoto(photo)?.tag || "";
                 if (groupMode === "rating") return String(decisionForPhoto(photo).rating || 0);
                 if (groupMode === "favorite") return decisionForPhoto(photo).favorite ? "0" : "1";
@@ -426,12 +400,9 @@ function PhotoBrowserSection({
             );
         }
         return result;
-    }, [cameraIdentityForPhoto, culledPhotos, decisionForPhoto, eventChapters, groupMode, photoKindForPhoto, preferences.sort.direction, preferences.sort.field, selectedCameraKeys, selectedChapterIds, selectedEventIds, selectedPhotoKindKeys, smartEvents]);
+    }, [cameraIdentityForPhoto, culledPhotos, decisionForPhoto, groupMode, photoKindForPhoto, preferences.sort.direction, preferences.sort.field, selectedCameraKeys, selectedPhotoKindKeys]);
     const groupLabelForPhoto = useCallback(photo => {
         if (!photo || groupMode === "none") return "";
-        if (groupMode === "event") {
-            return smartEvents.find(event => event.photoIds.includes(photo.id))?.label || "Unassigned";
-        }
         if (groupMode === "camera") return cameraIdentityForPhoto(photo)?.tag || "Unknown camera";
         if (groupMode === "rating") return decisionForPhoto(photo).rating
             ? `${decisionForPhoto(photo).rating}★`
@@ -442,20 +413,9 @@ function PhotoBrowserSection({
             ? "Burst Frames"
             : "Single Photos";
         return "";
-    }, [cameraIdentityForPhoto, decisionForPhoto, groupMode, photoKindForPhoto, smartEvents]);
-    const eventLabelForPhoto = useCallback(photo => {
-        const photoKey = photoDecisionKey(photo);
-        const chapter = eventChapters.items.find(item =>
-            item.photoKeys.includes(photoKey)
-        );
-        if (chapter) return chapter.name;
-        return smartEvents.find(event => event.photoIds.includes(photo?.id))?.label || "";
-    }, [eventChapters, smartEvents]);
-
+    }, [cameraIdentityForPhoto, decisionForPhoto, groupMode, photoKindForPhoto]);
     const filtersActive = hasActivePhotoBrowserFilters(preferences) ||
         cullingFilter !== CullingFilterMode.ALL ||
-        selectedEventIds.size > 0 ||
-        selectedChapterIds.size > 0 ||
         selectedCameraKeys.size > 0 ||
         selectedPhotoKindKeys.size > 0;
     const ratingFilterActive = preferences.ratingFilter.mode !== "any";
@@ -499,6 +459,7 @@ function PhotoBrowserSection({
         null;
 
     const closePreview = useCallback(() => {
+        previewOpenRef.current = false;
         setIsPreviewOpen(false);
         setPreviewSession(null);
         previewPhotoIndexRef.current = 0;
@@ -506,12 +467,14 @@ function PhotoBrowserSection({
         setPreviewOffset({ x: 0, y: 0 });
     }, []);
 
-    const openSelectedPreview = useCallback(targetPhoto => {
-        if (!previewCandidates.length || !reviewPreviewGate.acquire()) return;
-        setPreviewSession({ photos: previewCandidates, selectionOnly: selectedPhotoIds.size > 1 });
+    const openSelectedPreview = useCallback((targetPhoto, arrangePhotos) => {
+        const candidates = Array.isArray(arrangePhotos) ? arrangePhotos : previewCandidates;
+        if (!candidates.length || previewOpenRef.current) return;
+        previewOpenRef.current = true;
+        setPreviewSession({ photos: candidates, selectionOnly: !arrangePhotos && selectedPhotoIds.size > 1, workspaceLabel: arrangePhotos ? "Arrange Album" : "Library" });
         const targetId = targetPhoto?.id;
         const index = targetId
-            ? previewCandidates.findIndex(photo => photo?.id === targetId)
+            ? candidates.findIndex(photo => photo?.id === targetId)
             : 0;
         const normalized = index >= 0 ? index : 0;
         setPreviewIndex(normalized);
@@ -621,8 +584,6 @@ function PhotoBrowserSection({
         ));
         setDuplicateBusy(false);
         setDuplicateError(null);
-        setSelectedEventIds(new Set());
-        setSelectedChapterIds(new Set());
         setSelectedCameraKeys(new Set());
         setSelectedPhotoKindKeys(new Set());
         decisionRevision.current += 1;
@@ -683,8 +644,6 @@ function PhotoBrowserSection({
     }, [updatePreferences]);
 
     const clearFilters = useCallback(() => {
-        setSelectedEventIds(new Set());
-        setSelectedChapterIds(new Set());
         setSelectedCameraKeys(new Set());
         setSelectedPhotoKindKeys(new Set());
         setCullingFilter(CullingFilterMode.ALL);
@@ -881,13 +840,18 @@ function PhotoBrowserSection({
     }, [applyDecisionToSelected, decisionForPhoto, selectedPhotos]);
 
     const changeTargetDecision = useCallback((photo, changes) => {
-        if (photo?.id && selectedPhotoIdsRef.current.has(photo.id)) {
+        if (libraryOpen && photo?.id && selectedPhotoIdsRef.current.has(photo.id)) {
             applyDecisionToSelected(changes);
             return;
         }
         pushDecisionUndo();
         changePhotoDecision(photo, changes);
-    }, [applyDecisionToSelected, changePhotoDecision, pushDecisionUndo]);
+    }, [applyDecisionToSelected, changePhotoDecision, libraryOpen, pushDecisionUndo]);
+
+    const changeContextDecisions = useCallback((targets, changes) => {
+        pushDecisionUndo();
+        targets.forEach(photo => changePhotoDecision(photo, changes));
+    }, [changePhotoDecision, pushDecisionUndo]);
 
     const changePreviewDecision = useCallback(changes => {
         if (!previewPhoto) return;
@@ -903,87 +867,21 @@ function PhotoBrowserSection({
         if (changed) setHistoryRevision(revision => revision + 1);
     }, [eventChapters]);
 
-    const saveEventEdit = async (action, id, name, targets = selectedPhotos) => {
+    const saveEventEdit = async (action, id, name, targets = selectedPhotos, templateGroup) => {
         if (!eventsReady || eventSaving.current) throw new Error("Events are still loading or saving.");
         eventSaving.current = true;
         setEventBusy(true);
         try {
-            const next = editEvent(eventChapters, action, id, targets.map(photoDecisionKey), name || "New event");
+            const next = action === "preset" ? applyWeddingPresetEvents(eventChapters, name)
+                : editEvent(eventChapters, action, id, targets.map(photoDecisionKey), name || (action === "new" ? "New event" : ""), templateGroup);
             const saved = await App.savePhotoEventChapters(next, "PHOTO_EVENT_EDIT");
             pushEventUndo(); setEventChapters(saved);
             if (action === "move" || action === "new") {
                 const destination = action === "new" ? name : saved.items.find(item => item.chapterId === id)?.name;
-                setEventNotice(`${targets.length} photo${targets.length === 1 ? "" : "s"} moved to ${destination || "event"}. Undo is available above.`);
+                setEventNotice(`${targets.length} photo${targets.length === 1 ? "" : "s"} moved to ${destination || "event"}.`);
             }
-            setSelectedChapterIds(new Set()); setSelectedEventIds(new Set());
         } finally { eventSaving.current = false; setEventBusy(false); }
     };
-
-    const moveSelectedToNewEvent = useCallback((targets = selectedPhotos) => {
-        const captured = Array.isArray(targets) ? targets : selectedPhotos;
-        if (!captured.length) return;
-        newEventPhotos.current = [...captured];
-        setManageEvents(true);
-    }, [selectedPhotos]);
-
-    const eventFailed = () => setDecisionError("Event move failed. Please retry.");
-    const moveSelectedToEvent = useCallback(chapterId => {
-        if (!chapterId || !selectedPhotos.length) return;
-        if (chapterId === "new") {
-            moveSelectedToNewEvent();
-            return;
-        }
-        if (chapterId === "unassigned") {
-            saveEventEdit("restore")
-                .catch(eventFailed);
-            return;
-        }
-        saveEventEdit("move", chapterId)
-            .catch(eventFailed);
-    }, [moveSelectedToNewEvent, eventChapters, eventsReady, selectedPhotos]);
-
-    const handleEventDrop = useCallback((event, chapterId) => {
-        event.preventDefault();
-        const photoId = event.dataTransfer?.getData("text/plain");
-        const draggedPhoto = photos.find(photo => String(photo?.id) === String(photoId));
-        if (!draggedPhoto) return;
-        const targets = selectedPhotoIdsRef.current.has(draggedPhoto.id)
-            ? selectedPhotos
-            : [draggedPhoto];
-        if (!targets.length) return;
-        saveEventEdit("move", chapterId, "", targets)
-            .catch(eventFailed);
-    }, [photos, eventChapters, eventsReady, selectedPhotos]);
-
-    libraryDragOptions.current = {
-        enabled: () => eventsReady && !eventSaving.current && !eventEditing.current && !manageEvents && !contextMenu && !isPreviewOpen && !activeBurstGroup,
-        photos: id => libraryDragPhotos(photos, App.selection.selectedIds(), id),
-        commit: (drag, target) => {
-            if (drag.kind === "photos" && target.id === "new-event") {
-                moveSelectedToNewEvent(drag.photos);
-                return false; // Naming is pending; do not show a successful move yet.
-            }
-            // Membership uses the selection captured at lift, even if focus changes.
-            if (!eventChapters.items.some(item => item.chapterId === target.id) ||
-                (drag.kind === "photos" && drag.photos.some(photo => !photos.includes(photo)))) {
-                throw new Error("The drag source is no longer in this Library.");
-            }
-            return drag.kind === "event"
-                ? saveEventEdit(target.mode, drag.id, target.id)
-                : saveEventEdit("move", target.id, "", drag.photos);
-        },
-        retainSource: source => ThumbnailService.retainSource(source),
-        releaseSource: source => ThumbnailService.releaseSource(source),
-        onError: eventFailed
-    };
-    useLayoutEffect(() => bindLibraryDrag(libraryDragRoot.current, {
-        enabled: () => libraryDragOptions.current.enabled(),
-        photos: id => libraryDragOptions.current.photos(id),
-        commit: (drag, target) => libraryDragOptions.current.commit(drag, target),
-        retainSource: source => libraryDragOptions.current.retainSource(source),
-        releaseSource: source => libraryDragOptions.current.releaseSource(source),
-        onError: error => libraryDragOptions.current.onError(error)
-    }), [projectId, photos]);
 
     const selectAllPhotos = useCallback(() => {
         pushUndoState();
@@ -1030,6 +928,21 @@ function PhotoBrowserSection({
         });
     }, []);
 
+    const [previewThumbnailSize, setPreviewThumbnailSize] = useState(null);
+    useEffect(() => setPreviewThumbnailSize(null), [projectId]);
+    const thumbnailViewSize = previewThumbnailSize ?? preferences.thumbnailSize;
+    const previewLibraryZoom = useThumbnailZoomMotion(
+        {viewMode, thumbnailSize: thumbnailViewSize},
+        next => {
+            switchView(next.viewMode);
+            setPreviewThumbnailSize(next.thumbnailSize);
+        },
+        next => {
+            if (next.viewMode === "icons") updatePreferences({thumbnailSize: next.thumbnailSize});
+        },
+        projectId
+    );
+
     const libraryControls = [
         { id: "photo-browser-view", label:"View", value:viewMode, options:PHOTO_VIEW_OPTIONS, onChange:switchView},
         { id: "photo-browser-sort", label:"Sort", value:preferences.sort.field, options:PHOTO_SORT_OPTIONS, onChange:field => updateSort({field})},
@@ -1064,12 +977,18 @@ function PhotoBrowserSection({
         setSelectedCount(snapshot.size);
     }), []);
 
+    const recordStoryOrder = useCallback(previousOrder => {
+        libraryHistoryRef.current.push(PhotoLibraryHistoryKind.STORY_ORDER, previousOrder);
+        setHistoryRevision(revision => revision + 1);
+    }, []);
+
     const currentHistorySnapshot = useCallback(kind => {
         if (kind === PhotoLibraryHistoryKind.SELECTION) {
             return selectedPhotoIdListFromState();
         }
         if (kind === PhotoLibraryHistoryKind.DECISION) return decisions;
         if (kind === PhotoLibraryHistoryKind.EVENT) return eventChapters;
+        if (kind === PhotoLibraryHistoryKind.STORY_ORDER) return App.getPhotoStoryOrder();
         return null;
     }, [decisions, eventChapters, selectedPhotoIdListFromState]);
 
@@ -1089,6 +1008,14 @@ function PhotoBrowserSection({
             });
             return;
         }
+        if (entry.kind === PhotoLibraryHistoryKind.STORY_ORDER) {
+            App.photoWorkspace.savePhotoStoryOrder(entry.snapshot, projectId).catch(error => {
+                setEventNotice(error?.message || "Could not restore the photo sequence.");
+                setStoryOrderHistoryRevision(revision => revision + 1);
+            });
+            setStoryOrderHistoryRevision(revision => revision + 1);
+            return;
+        }
         if (entry.kind === PhotoLibraryHistoryKind.EVENT) {
             setEventChapters(entry.snapshot);
             App.savePhotoEventChapters(
@@ -1100,7 +1027,7 @@ function PhotoBrowserSection({
                 App.getPhotoEventChapters(), photos
             )));
         }
-    }, [applySelectedIds, photos]);
+    }, [applySelectedIds, photos, projectId]);
 
     const handleUndoSelection = useCallback(() => {
         applyHistoryEntry(
@@ -1160,7 +1087,7 @@ function PhotoBrowserSection({
                 }
                 return;
             }
-            if (eventEditing.current || manageEvents || reviewPreviewGate.isActive() || (!activeBurstGroup && event.defaultPrevented) || event.isComposing) return;
+            if (eventEditing.current || previewOpenRef.current || (!activeBurstGroup && event.defaultPrevented) || event.isComposing) return;
             const isEditable = blocksPhotoReviewKeys(event.target);
             const key = photoReviewKey(event);
             const lowerKey = key?.toLowerCase();
@@ -1176,6 +1103,21 @@ function PhotoBrowserSection({
                 command && (lowerKey === "d" || event.code === "KeyD");
 
             if (isEditable && !activeBurstGroup) return;
+            if (!libraryOpen) {
+                const photoKey = (key === " " && !event.repeat) || /^Arrow(Left|Right|Up|Down)$/.test(key);
+                if (photoKey && !command && !event.altKey &&
+                    !event.target?.closest?.('button, [role="button"]') && arrangePreviewSelection.current?.(key)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    return;
+                }
+                if (event.altKey || event.repeat || (!isUndo && !isRedo)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (isRedo) handleRedoSelection();
+                else handleUndoSelection();
+                return;
+            }
             // Modified letters belong to the host (e.g. Cmd+R), not decisions.
             if (event.altKey || (command && !isSelectAll && !isUndo && !isRedo && !isDeselectAll)) return;
             if (event.repeat && (lowerKey === " " || lowerKey === "r" || lowerKey === "f" || /^[0-5]$/.test(lowerKey))) return;
@@ -1330,8 +1272,8 @@ function PhotoBrowserSection({
         // the focused browser/control while intercepting the host shortcut.
         return bindPhotoReviewKeys(handleKeyDown);
     }, [
+        libraryOpen,
         contextMenu,
-        manageEvents,
         clearSelected,
         activeBurstGroup,
         activeBurstPhoto,
@@ -1359,13 +1301,17 @@ function PhotoBrowserSection({
 
     return (
         <section ref={libraryDragRoot} className="photo-browser-shell" aria-label="Photo browser">
-            <nav className="photo-workflow-tabs" aria-label="Photos workflow">
-                <button type="button" className="is-active" aria-current="page">Library</button>
-                <button type="button" disabled title="Complete Library review before sequencing">Sequence <span>⌾</span></button>
-                <button type="button" disabled title="Complete Sequence before album selection">Album Selects <span>⌾</span></button>
-            </nav>
-
-            <div className={`photo-library-workspace${inspectorCollapsed ? " is-inspector-collapsed" : ""}`}>
+            {arrangeAlbumOpen && <PhotoSequence key={projectId} projectId={projectId} photos={photos}
+                cameraIdentityForPhoto={cameraIdentityForPhoto}
+                decisionForPhoto={decisionForPhoto} thumbnailSize={preferences.thumbnailSize}
+                eventChapters={eventChapters} eventsReady={eventsReady && !eventBusy} eventNotice={eventNotice}
+                onEditEvent={saveEventEdit} eventToReview={eventToReview}
+                onAutoEvents={() => {eventEditing.current = true; setAutoEventsOpen(true);}}
+                onWeddingPreset={entries => saveEventEdit("preset", "", entries, [])}
+                storyOrderHistoryRevision={storyOrderHistoryRevision} onStoryOrderChange={recordStoryOrder}
+                onPhotoPreview={openSelectedPreview} previewSelectionRef={arrangePreviewSelection} onPhotoDecisionChange={changeTargetDecision}
+                onContextDecision={changeContextDecisions} />}
+            <div style={!libraryOpen ? { display: "none" } : undefined} className={`photo-library-workspace${inspectorCollapsed ? " is-inspector-collapsed" : ""}`}>
                 <aside className="photo-library-sidebar" aria-label="Library filters">
                     <div className="photo-library-sidebar-title">
                         <strong>Library</strong>
@@ -1548,42 +1494,6 @@ function PhotoBrowserSection({
                         )}
                         </div>
                     </section>
-                    <section className={`photo-library-sidebar-section photo-library-events${collapsedLibrarySections.has("events") ? " is-collapsed" : ""}`}>
-                        <div className="photo-library-section-heading">
-                            <SidebarButton
-                                className="photo-library-facet-heading"
-                                onClick={() => toggleLibrarySection("events")}
-                                aria-expanded={!collapsedLibrarySections.has("events")}
-                            >
-                                <span>Events</span>
-                                <span aria-hidden="true">{collapsedLibrarySections.has("events") ? "+" : "−"}</span>
-                            </SidebarButton>
-                        </div>
-                        <div className="photo-library-facet-list">
-                        <SidebarButton className={`photo-facet-button${!selectedEventIds.size && !selectedChapterIds.size ? " is-active" : ""}`} onClick={() => {setSelectedEventIds(new Set()); setSelectedChapterIds(new Set());}}>
-                            <span>All photos</span><small>{photos.length}</small>
-                        </SidebarButton>
-                        <SidebarButton className="photo-library-inline-action" disabled={!eventsReady || eventBusy || !photos.length} onClick={() => {eventEditing.current = true; setAutoEventsOpen(true);}}>✦ Auto Events</SidebarButton>
-                        {!eventsReady && <small>Reading event metadata…</small>}
-                        {eventsReady && photos.some(photo => photo.metadataReadFailed) && <small>Some photos have unavailable metadata; their groups may need review.</small>}
-                        <EventManager items={eventChapters.items.filter(item => item.photoKeys.length)}
-                            selected={selectedChapterIds} onSelect={(id, event) => toggleFacet(setSelectedChapterIds, id, event)}
-                            onDrop={handleEventDrop} ready={eventsReady && !eventBusy} creating={manageEvents}
-                            onEditingChange={onEventEditingChange}
-                            onEdit={(action, id, name) => saveEventEdit(action, id, name, action === "new" ? newEventPhotos.current : selectedPhotos)}
-                            onClose={() => { setManageEvents(false); newEventPhotos.current = []; }} />
-                        <SidebarButton
-                            className="photo-library-inline-action"
-                            data-library-event="new-event" data-event-name="New event"
-                            data-drop-ready={eventsReady && !eventBusy && !manageEvents ? "true" : "false"}
-                            onClick={moveSelectedToNewEvent}
-                            disabled={!selectedPhotos.length || !eventsReady || eventBusy}
-                            title="Create an event from the selected photos"
-                        >
-                            + New event
-                        </SidebarButton>
-                        </div>
-                    </section>
                     <section className={`photo-library-sidebar-section photo-library-cameras${collapsedLibrarySections.has("cameras") ? " is-collapsed" : ""}`}>
                         <SidebarButton
                             className="photo-library-facet-heading"
@@ -1625,11 +1535,9 @@ function PhotoBrowserSection({
                     <header className="photo-library-review-header">
                         <h2>Photos</h2>
                         <div className="library-header-actions">
-                            <SidebarButton aria-pressed={showShortcuts} onClick={() => setShowShortcuts(value => !value)} title="Keyboard shortcuts">? Shortcuts</SidebarButton>
                             <SidebarButton aria-expanded={!inspectorCollapsed} onClick={() => setInspectorCollapsed(value => !value)}>{inspectorCollapsed ? "Show preview" : "Hide preview"}</SidebarButton>
                         </div>
                     </header>
-                    {showShortcuts && <div className="library-shortcut-help" role="note">Arrow keys: navigate · Space: preview · 0–5: rating · F: favorite · R: reject · Esc: close</div>}
 
                     {eventNotice && <div className="library-shortcut-help" role="status">{eventNotice}</div>}
                     {filtersActive && <div className="library-filter-chips" aria-label="Active filters">
@@ -1641,7 +1549,6 @@ function PhotoBrowserSection({
                         {preferences.duplicatesOnly && <SidebarButton onClick={() => updatePreferences({duplicatesOnly: false})}>Duplicates ×</SidebarButton>}
                         {preferences.favoritesOnly && <SidebarButton onClick={() => updatePreferences({favoritesOnly: false})}>Favorites ×</SidebarButton>}
                         {selectedCameraKeys.size > 0 && <SidebarButton onClick={() => setSelectedCameraKeys(new Set())}>Cameras ({selectedCameraKeys.size}) ×</SidebarButton>}
-                        {(selectedEventIds.size > 0 || selectedChapterIds.size > 0) && <SidebarButton onClick={() => {setSelectedEventIds(new Set()); setSelectedChapterIds(new Set());}}>Events ×</SidebarButton>}
                         {selectedPhotoKindKeys.size > 0 && <SidebarButton onClick={() => setSelectedPhotoKindKeys(new Set())}>Photo type ×</SidebarButton>}
                         {cullingFilter !== CullingFilterMode.ALL && <SidebarButton onClick={() => setCullingFilter(CullingFilterMode.ALL)}>Review filter ×</SidebarButton>}
                         <SidebarButton onClick={clearFilters}>Clear filters</SidebarButton>
@@ -1723,7 +1630,7 @@ function PhotoBrowserSection({
                         </button>
                     </div>
                 ) : (
-                    <ThumbnailGrid
+                    libraryOpen && <ThumbnailGrid
                         onPhotoPreview={openSelectedPreview}
                         photos={visiblePhotos}
                         onPhotoClick={onPhotoClick}
@@ -1737,9 +1644,8 @@ function PhotoBrowserSection({
                         cameraIdentityForPhoto={cameraIdentityForPhoto}
                         groupMode={groupMode}
                         groupLabelForPhoto={groupLabelForPhoto}
-                        eventLabelForPhoto={eventLabelForPhoto}
                         sort={preferences.sort}
-                        thumbnailSize={preferences.thumbnailSize}
+                        thumbnailSize={thumbnailViewSize}
                         onSortChange={changeListSort}
                         onPhotoDecisionChange={changeTargetDecision}
                     />
@@ -1770,13 +1676,10 @@ function PhotoBrowserSection({
                         </span>
                         <span><strong>Group</strong> {groupMode === "none" ? "None" : groupMode}</span>
                         <div className="photo-browser-status-actions photo-thumbnail-size-control" role="toolbar" aria-label="Thumbnail size and view">
-                            <ThumbnailZoom viewMode={viewMode} size={preferences.thumbnailSize}
-                                onChange={(next, persist) => {
-                                    switchView(next.viewMode);
-                                    if (next.viewMode === "icons") updatePreferences({thumbnailSize:next.thumbnailSize}, {persist});
-                                }} />
-                            <SidebarButton className={`photo-footer-view${viewMode === "icons" ? " is-active" : ""}`} title="Grid view" aria-label="Grid view" aria-pressed={viewMode === "icons"} onClick={() => switchView("icons")}><ToolbarIcon kind="Grid" /></SidebarButton>
-                            <SidebarButton className={`photo-footer-view${viewMode === "list" ? " is-active" : ""}`} title="List view" aria-label="List view" aria-pressed={viewMode === "list"} onClick={() => switchView("list")}><ToolbarIcon kind="List" /></SidebarButton>
+                            <ThumbnailZoom viewMode={viewMode} size={thumbnailViewSize} wheelZoom
+                                onChange={previewLibraryZoom} />
+                            <SidebarButton className={`photo-footer-view${viewMode === "icons" ? " is-active" : ""}`} title="Grid view" aria-label="Grid view" aria-pressed={viewMode === "icons"} onClick={() => previewLibraryZoom({viewMode: "icons", thumbnailSize: thumbnailViewSize})}><ToolbarIcon kind="Grid" /></SidebarButton>
+                            <SidebarButton className={`photo-footer-view${viewMode === "list" ? " is-active" : ""}`} title="List view" aria-label="List view" aria-pressed={viewMode === "list"} onClick={() => previewLibraryZoom({viewMode: "list", thumbnailSize: thumbnailViewSize})}><ToolbarIcon kind="List" /></SidebarButton>
                         </div>
                     </div>
                 </section>
@@ -1793,7 +1696,6 @@ function PhotoBrowserSection({
                                 <div className="photo-inspector-summary">
                                     <strong>{focusedPhoto.name}</strong>
                                     <span>
-                                        {eventLabelForPhoto(focusedPhoto) || "Unassigned event"}{" · "}
                                         <b style={{ color: cameraIdentityForPhoto(focusedPhoto)?.color }}>
                                             {cameraIdentityForPhoto(focusedPhoto)?.tag || "—"}
                                         </b>
@@ -1845,22 +1747,6 @@ function PhotoBrowserSection({
                                 <button type="button" className={selectedAllFavorite ? "is-active" : ""} onClick={setSelectedFavorite} disabled={!selectedPhotos.length}>{selectedAllFavorite ? "♥ Favorite" : "♡ Favorite"}</button>
                                 <button type="button" className={selectedAllRejected ? "is-rejected" : ""} onClick={rejectSelected} disabled={!selectedPhotos.length}>{selectedAllRejected ? "↶ Unreject" : "⊘ Reject"}</button>
                             </div>
-                            <UxpDropdown
-                                value=""
-                                options={[
-                                    { value: "", label: "Move to Event…" },
-                                    { value: "new", label: "+ New Event" },
-                                    ...eventChapters.items.filter(chapter => chapter.photoKeys.length).map(chapter => ({
-                                        value: chapter.chapterId,
-                                        label: `${chapter.name} (${chapter.photoKeys.length})`
-                                    })),
-                                    { value: "unassigned", label: "Remove from Event" }
-                                ]}
-                                onValueChange={moveSelectedToEvent}
-                                disabled={!selectedPhotos.length}
-                                className="photo-browser-control photo-inspector-event-select"
-                                ariaLabel="Move selected photos to an event"
-                            />
                         </section>
                     )}
 
@@ -1879,7 +1765,6 @@ function PhotoBrowserSection({
                                 </div>
                             ) : (
                                 <div className="photo-inspector-keywords">
-                                    <span>{eventLabelForPhoto(focusedPhoto) || "Unassigned event"}</span>
                                     <span>{decisionForPhoto(focusedPhoto).favorite ? "Favorite" : "No favorite tag"}</span>
                                     <span>{decisionForPhoto(focusedPhoto).culling === CullingStatus.REJECT ? "Rejected" : "Included"}</span>
                                 </div>
@@ -1908,26 +1793,29 @@ function PhotoBrowserSection({
             </div>
 
             {autoEventsOpen && <AutoEventsDialog photos={photos}
+                destinationEvents={eventChapters.weddingPreset
+                    ? eventChapters.items.filter(item => item.name !== "Unassigned")
+                    : null}
                 onClose={() => {eventEditing.current = false; setAutoEventsOpen(false);}}
-                onApply={async (proposal, approved) => {
+                onApply={async (proposal, approved, destinations) => {
                     if (eventSaving.current || !eventsReady) throw new Error("Events are busy. Please retry.");
-                    const next = applyPhotoEventProposals(eventChapters, photos, proposal, approved);
+                    const next = applyPhotoEventProposals(eventChapters, photos, proposal, approved, destinations);
                     eventSaving.current = true; setEventBusy(true);
                     try {
                         const saved = await App.savePhotoEventChapters(next, "PHOTO_AUTO_EVENTS_APPLY");
                         pushEventUndo(); setEventChapters(saved);
-                        setSelectedChapterIds(new Set()); setSelectedEventIds(new Set());
-                        setEventNotice(`${approved.length} suggested events applied. Undo is available above.`);
+                        setEventNotice(`${approved.length} suggestions applied.`);
                     } finally {eventSaving.current = false; setEventBusy(false);}
                 }} />}
 
             {isPreviewOpen && previewPhoto && (
                 <PhotoReviewPreview photo={previewPhoto} photos={previewPhotos} index={previewIndex}
-                    count={previewPhotos.length} selectionOnly={previewSession?.selectionOnly}
-                    selected={selectedPhotoIds.has(previewPhoto.id)}
+                    count={previewPhotos.length} workspaceLabel={previewSession?.workspaceLabel} selectionOnly={previewSession?.selectionOnly}
+                    selected={previewSession?.workspaceLabel === "Arrange Album" ? undefined : selectedPhotoIds.has(previewPhoto.id)}
                     decision={decisionForPhoto(previewPhoto)}
                     camera={cameraIdentityForPhoto(previewPhoto)}
-                    eventLabel={eventLabelForPhoto(previewPhoto)}
+                    eventLabel={arrangeAlbumOpen ? eventChapters.items.find(chapter =>
+                        chapter.photoKeys.includes(photoDecisionKey(previewPhoto)))?.name || "Unassigned" : undefined}
                     onChangeDecision={changePreviewDecision} onClose={closePreview}
                     onNavigate={step => step === "first" ? setPreviewPhoto(0)
                         : step === "last" ? setPreviewPhoto(previewPhotos.length - 1)
@@ -2076,15 +1964,9 @@ function PhotoBrowserSection({
             )}
 
             {contextMenu && <PhotoContextMenu menu={contextMenu} menuRef={contextMenuRef} controls={libraryControls}
-                events={eventChapters.items.filter(item => item.photoKeys.length)} ready={eventsReady && !eventBusy}
+                ready={eventsReady && !eventBusy}
                 decisionForPhoto={decisionForPhoto} onClose={() => setContextMenu(null)}
-                onMove={id => saveEventEdit("move", id, "", contextMenu.photos).catch(eventFailed)}
-                onEditingChange={onEventEditingChange}
-                onNew={name => saveEventEdit("new", "", name, contextMenu.photos)}
-                onDecision={changes => {
-                    pushDecisionUndo();
-                    contextMenu.photos.forEach(photo => changePhotoDecision(photo, changes));
-                }} />}
+                onDecision={changes => changeContextDecisions(contextMenu.photos, changes)} />}
 
 
         </section>

@@ -85,10 +85,10 @@ class BrowserDecodeScheduler {
 
     }
 
-    cancel(key) {
+    cancel(key, {queuedOnly = false} = {}) {
 
         const job = this.jobs.get(key);
-        if (!job || job.cancelled) return;
+        if (!job || job.cancelled || (queuedOnly && job.active)) return;
 
         const index = this.pending.indexOf(job);
         if (index >= 0) this.pending.splice(index, 1);

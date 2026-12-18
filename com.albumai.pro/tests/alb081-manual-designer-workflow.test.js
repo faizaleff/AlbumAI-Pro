@@ -1,3 +1,4 @@
+import {bindHoldAction, DraftAction} from "../src/components/DesignPreviewControls";
 import {transferSpreadPhoto, bindSpreadDrag} from "../src/components/spreadDrag";
 import { PsdPreviews } from "../src/services/TemplateDocumentReader";
 import TemplateDocumentPanel from "../src/components/TemplateDocumentPanel";
@@ -40,6 +41,68 @@ function check(condition, message) {
 export async function runAlb081Tests() {
     console.info("Starting ALB-081 Manual Designer Workflow tests...");
 
+    {
+        const hub = () => {
+            const listeners = {}, attrs = {};
+            return {style: {}, addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+                removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(item => item !== fn); },
+                setAttribute(k,v) {attrs[k]=v;}, removeAttribute(k) {delete attrs[k];},
+                fire(type, data = {}) { const e = {clientX: 10, clientY: 10, button: 0, preventDefault() {this.prevented=true;}, stopPropagation() {}, ...data};
+                    (listeners[type] || []).forEach(fn => fn(e)); return e; }};
+        };
+        const node = hub(), doc = hub(), host = hub(); let holds = 0;
+        const cleanup = bindHoldAction(node, () => holds++, doc, host);
+        node.fire("mousedown"); doc.fire("mouseup");
+        check(!node.fire("click").prevented && !holds, "Short click is left available to apply/reject only the selected spread");
+        node.fire("mousedown"); await new Promise(resolve => setTimeout(resolve, 650)); doc.fire("mouseup");
+        check(holds === 1 && node.fire("click").prevented, "Hold reveals all-spreads option and suppresses accidental single-spread action on release");
+        node.fire("mousedown"); doc.fire("mousemove", {clientX: 40});
+        await new Promise(resolve => setTimeout(resolve, 650));
+        check(holds === 1 && node.fire("click").prevented, "Dragging away cancels hold and cannot apply changes");
+        node.fire("keydown", {key: "ArrowDown"});
+        check(holds === 2, "Keyboard users can open the all-spreads action");
+        node.fire("mousedown"); cleanup(); await new Promise(resolve => setTimeout(resolve, 650));
+        check(holds === 2, "Unmount cancels pending hold actions");
+
+    }
+    {
+        const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = dispatcher.current, state = []; let cursor = 0, single = 0, all = 0;
+        const hooks = {useRef: value => {const i=cursor++; return state[i] || (state[i]={current:value});},
+            useState: initial => {const i=cursor++; if (!(i in state)) state[i]=initial; return [state[i], value=>{state[i]=value;}];}, useEffect() {},useMemo(fn){cursor++;return fn();}};
+        const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value && typeof value === "object" ? [value,...nodes(value.props?.children)] : [];
+        const render = () => {cursor=0;dispatcher.current=hooks;try{return nodes(DraftAction({label:"Apply",count:2,scopeKey:"one",onSingle:()=>single++,onAll:()=>all++}));}finally{dispatcher.current=previous;}};
+        render().find(n=>n.props?.className?.includes("design-draft-primary")).props.onClick();
+        check(single===1 && all===0, "Apply click invokes only the selected spread callback");
+        render().find(n=>n.props?.className==="design-draft-more").props.onClick();
+        const option=render().find(n=>n.props?.["aria-label"]==="Apply all (2)");
+        check(!!option && all===0, "Revealing Apply all does not execute it"); option.props.onClick();
+        check(all===1 && single===1 && !render().some(n=>n.props?.className==="design-draft-menu"), "Explicit Apply all click executes once and closes the menu");
+    }
+
+    {
+        const dispatcher = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+        const previous = dispatcher.current, state = []; let cursor = 0, removals = 0;
+        const hooks = {useRef: value => {const i=cursor++; return state[i] || (state[i]={current:value});},
+            useState: initial => {const i=cursor++; if (!(i in state)) state[i]=typeof initial === "function" ? initial() : initial;
+                return [state[i], value=>{state[i]=typeof value === "function" ? value(state[i]) : value;}];}, useEffect() {},useMemo(fn){cursor++;return fn();},useCallback(fn){cursor++;return fn;}};
+        const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value && typeof value === "object" ? [value,...nodes(value.props?.children)] : [];
+        const sheets = [{id:"one",templateId:"t",slots:[]},{id:"two",templateId:"t",slots:[]}];
+        const render = () => {cursor=0;dispatcher.current=hooks;try{return nodes(DesignWorkspace({sheets,sheet:sheets[0],onRemoveAllSheets:()=>removals++}));}finally{dispatcher.current=previous;}};
+        render().find(n=>n.type===SheetStoryboardStrip).props.onRemoveAllSheets();
+        check(removals===0 && render().some(n=>n.props?.["aria-label"]==="Remove all spreads?"), "Remove all opens confirmation without removing anything");
+        render().find(n=>n.props?.children==="Cancel").props.onClick();
+        check(removals===0 && !render().some(n=>n.props?.["aria-label"]==="Remove all spreads?"), "Cancel retains every spread");
+        render().find(n=>n.type===SheetStoryboardStrip).props.onRemoveAllSheets();
+        render().find(n=>n.props?.children==="Remove all spreads").props.onClick();
+        check(removals===1, "Only confirmation invokes the remove-all operation");
+        const before=createAlbumSheetHistory({schemaVersion:1,sheets});
+        const removed=applyAlbumSheetHistoryMutation(before,{intent:AlbumSheetMutationIntent.SET_SHEETS,sheets:[]});
+        check(removed.accepted && removed.history.present.sheets.length===0, "Remove all is one album history transaction");
+        const undone=undoAlbumSheetHistory(removed.history);
+        check(undone.history.present.sheets.length===2, "Album Undo can restore removed spreads");
+    }
+
     const initialAlbum = {
         schemaVersion: 1,
         sheets: [
@@ -58,6 +121,34 @@ export async function runAlb081Tests() {
         check(!!before, "Metadata dimensions support live brush-slot zoom");
         check(Math.abs((.5-before.y)/before.height - (.5-after.y)/after.height) < 1e-9,
             "Zoom preserves the visible centre of a top-anchored photo");
+    }
+    {
+        for (const [photo, aspect] of [[{width:600,height:900}, 1.5], [{width:900,height:600}, .67]]) {
+            const region = {width:1,height:1};
+            const slot = {fitMode:"fit"};
+            const before = draftPhotoFrame(slot, photo, region, aspect);
+            const position = zoomPhotoPosition(slot, photo, region, aspect, .5);
+            const grown = draftPhotoFrame({...slot, position}, photo, region, aspect);
+            check(Math.abs(grown.width / before.width - 1.5) < 1e-9 &&
+                Math.abs(grown.height / before.height - 1.5) < 1e-9, "Mixed-orientation fit zoom scales both photo axes uniformly");
+            check(Math.abs(grown.x + grown.width / 2 - .5) < 1e-9 &&
+                Math.abs(grown.y + grown.height / 2 - .5) < 1e-9, "Zoom around slot center keeps the fitted photo centered");
+            check(zoomPhotoPosition({...slot, position}, photo, region, aspect, -.5).zoom === 1,
+                "Zoom out restores the original fit");
+            const fill = {cropFocus: "right"};
+            const intermediate = zoomPhotoPosition(fill, photo, region, aspect, -.05);
+            check(Math.abs(intermediate.zoom - .95) < 1e-9, "A slot-covering photo zooms out smoothly below 100%");
+            const fitted = zoomPhotoPosition({...fill, position: intermediate}, photo, region, aspect, -3);
+            const fittedFrame = draftPhotoFrame({...fill, position: fitted}, photo, region, aspect);
+            check(Math.abs(Math.max(fittedFrame.width, fittedFrame.height) - 1) < 1e-9 &&
+                Math.min(fittedFrame.width, fittedFrame.height) < 1 &&
+                Math.abs(fittedFrame.x + fittedFrame.width / 2 - .5) < 1e-9 &&
+                Math.abs(fittedFrame.y + fittedFrame.height / 2 - .5) < 1e-9,
+                "Zoom out stops at the centered full-photo fit in both orientations");
+            check(zoomPhotoPosition({...fill, position: fitted}, photo, region, aspect, -.05).zoom === fitted.zoom &&
+                Math.abs(zoomPhotoPosition({...fill, position: fitted}, photo, region, aspect, .05).zoom - fitted.zoom * 1.05) < 1e-9,
+                "Further zoom out holds the fit and zoom in resumes from the same scale");
+        }
     }
     {
         const a = [{slotId:1,photoId:"a",position:{zoom:1.2}}], b = [{slotId:9,photoId:"b"}];
@@ -965,10 +1056,10 @@ export async function runAlb081Tests() {
         const html = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace photos={photos} sheets={sheets}
             sheet={sheets[0]} template={template} templates={[template]}
             ImageComponent={({photo}) => <img alt={photo.name}/>} templateTools={<span>Template setup</span>}/>);
-        for (const label of ["Photos and templates", "Spread workspace", "Selected item settings", "Album spreads", "Open in Photoshop", "Template setup", "Spread name"]) {
+        for (const label of ["Photos and templates", "Spread workspace", "Selected item settings", "Album spreads", "Spread editing tools", "Template setup", "Spread name"]) {
             check(html.includes(label), "Three-pane workspace retains " + label);
         }
-        check(html.includes("Update preview to see the layout") && html.includes("Edit photos"), "Workspace separates exact preview from photo assignment editing");
+        check(html.includes("Generate the template preview") && html.includes("Edit photos"), "Workspace offers explicit preview generation without automatic rendering");
         const key = PsdPreviews.key("qa", sheets[0], template, photos);
         PsdPreviews.set(key, {status: "ready", src: "data:image/jpeg;base64,EXACT"});
         const ready = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={photos} sheets={sheets}
@@ -1010,7 +1101,15 @@ export async function runAlb081Tests() {
             sheets={[emptySheet, {...emptySheet, id: "second"}]} sheet={emptySheet} template={template} templates={[template]}
             drafts={{empty: {base: emptySheet, slots: []}, second: {base: {...emptySheet, id: "second"}, slots: []}}}/>);
         check(!multi.includes("design-thumb-move") && multi.includes("Remove spread 1"), "Compact thumbnails replace arrows with remove controls");
-        check(multi.includes("Apply all (2)"), "Multiple pending spreads expose one Apply all action");
+        check(multi.includes('aria-label="Apply options"') && multi.includes('aria-label="Reject options"'), "Pending drafts expose discoverable all-spread menus");
+        check(multi.includes("Apply changes — click for this spread; hold for all") && multi.includes("Reject changes — click for this spread; hold for all"), "Apply and Reject explain click and hold scopes");
+        check(!multi.includes('aria-label="Move"') && !multi.includes('aria-label="Change photo"') && !multi.includes('Zoom: click') && !multi.includes('Open in Photoshop'),
+            "Mouse gestures replace tool modes and redundant Photoshop opening");
+        check(multi.indexOf('aria-label="Spread editing tools"') > multi.indexOf('design-canvas-heading') &&
+            multi.indexOf('aria-label="Spread editing tools"') < multi.indexOf('design-commit-actions') &&
+            multi.indexOf('design-commit-actions') < multi.indexOf('design-preview-surface') && !multi.includes('Move toolbar'),
+            "Fixed tools sit left of Apply/Reject in the same heading without a move handle");
+        check(multi.includes('aria-label="Remove all spreads"'), "Remove all is available separately from each thumbnail delete control");
         check(!/disabled=""[^>]*aria-label="Select spread/.test(multi), "Drafts do not disable spread navigation");
         check(!/design-spread-add[^>]*disabled/.test(multi), "Drafts do not disable adding the next spread");
         check((multi.match(/aria-label="Refresh preview"/g) || []).length === 2, "All pending spread thumbnails expose their own refresh action");
@@ -1073,11 +1172,15 @@ export async function runAlb081Tests() {
         root.fire("wheel", {clientX: 120, clientY: 40, deltaY: -1, preventDefault: () => prevented++, stopPropagation() {}});
         root.fire("wheel", {clientX: 120, clientY: 40, deltaY: -1, preventDefault: () => prevented++, stopPropagation() {}});
         await new Promise(resolve => setTimeout(resolve, 1));
-        assert.deepStrictEqual(zooms, [["17", .15]]);
+        assert.deepStrictEqual(zooms, [["17", .15, {x:.25,y:.25}]]);
         check(prevented === 3, "Wheel zoom is scoped to the hovered photo slot and coalesced per frame");
         root.fire("mousewheel", {clientX: 120, clientY: 40, wheelDelta: 120});
         await new Promise(resolve => setTimeout(resolve, 1));
         check(zooms.at(-1)?.[1] === .05, "Legacy UXP mousewheel events zoom the hovered slot");
+        zooms.pop();
+        root.fire("mousewheel", {target: {closest: selector => selector === "[data-preview-slot]" ? nodes[0] : null}, wheelDeltaY: 120});
+        await new Promise(resolve => setTimeout(resolve, 1));
+        check(zooms.at(-1)?.[1] === .05 && zooms.length === 2, "UXP wheel events without pointer coordinates resolve the actual target slot");
         zooms.pop();
         nodes[0].attrs["data-pan-supported"] = "false";
         down(); move(220); up(220);

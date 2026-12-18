@@ -1,7 +1,8 @@
 export const PhotoLibraryHistoryKind = Object.freeze({
     SELECTION: "selection",
     DECISION: "decision",
-    EVENT: "event"
+    EVENT: "event",
+    STORY_ORDER: "story-order"
 });
 
 export default class PhotoLibraryHistory {

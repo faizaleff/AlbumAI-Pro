@@ -1,4 +1,5 @@
 import assert from "assert";
+import { reflowTemplate } from "../src/components/ManualSpread";
 
 import { AppController } from "../src/app/AppController";
 import ProjectEngine from "../src/core/ProjectEngine";
@@ -229,6 +230,23 @@ async function run() {
             validationSchemaVersion: 0
         }]);
         assert.strictEqual(stale.sheets[0].state, AlbumSheetTemplateState.STALE_TEMPLATE);
+    });
+
+    await test("duplicates beside its source or at the end without sharing nested edits", () => {
+        const initial = inspectAlbum({schemaVersion:1, sheets:[
+            {id:"a",templateId:"t",slots:[{slotId:1,photoId:"photo",cropFocus:"center",position:{x:.2,y:.1,zoom:1.5}}]},
+            {id:"b",templateId:"t"}, {id:"c",templateId:"t"}
+        ]}).album;
+        const next=applyAlbumSheetMutation(initial,{intent:AlbumSheetMutationIntent.DUPLICATE,sheetId:"a",newSheetId:"a-copy"});
+        assert.strictEqual(next.accepted,true);
+        assert.deepStrictEqual(next.album.sheets.map(s=>s.id),["a","a-copy","b","c"]);
+        assert.deepStrictEqual(next.album.sheets[1].slots,initial.sheets[0].slots);
+        assert.notStrictEqual(next.album.sheets[1].slots,initial.sheets[0].slots);
+        assert.notStrictEqual(next.album.sheets[1].slots[0],initial.sheets[0].slots[0]);
+        const end=applyAlbumSheetMutation(initial,{intent:AlbumSheetMutationIntent.DUPLICATE,sheetId:"a",newSheetId:"a-end",targetIndex:3});
+        assert.deepStrictEqual(end.album.sheets.map(s=>s.id),["a","b","c","a-end"]);
+        assert.strictEqual(applyAlbumSheetMutation(initial,{intent:AlbumSheetMutationIntent.DUPLICATE,sheetId:"a",newSheetId:"bad",targetIndex:4}).accepted,false);
+        assert.deepStrictEqual(initial.sheets.map(s=>s.id),["a","b","c"]);
     });
 
     await test("applies only detached canonical Sheet mutations", () => {
@@ -541,7 +559,7 @@ async function run() {
         controller.currentAlbumSheetRenderRequest = null;
         controller.project = { getProject: () => project };
         controller.projectTemplateRegistry = { getAll: () => registry };
-        controller.photoWorkspace = { getPhotoDecisions: () => ({}),
+        controller.photoWorkspace = { getPhotoStoryOrder: () => ({}), getPhotoDecisions: () => ({}),
             getPhotos: () => [{ id: "photo-2", selected: true }, { id: "photo-1", selected: true }]
         };
         controller.revalidateProjectTemplates = async () => ({
@@ -596,7 +614,7 @@ async function run() {
         controller.project = { getProject: () => project };
         controller.projectTemplateRegistry = { getAll: () => registry };
         // Empty library selection (no photos selected)
-        controller.photoWorkspace = { getPhotoDecisions: () => ({}),
+        controller.photoWorkspace = { getPhotoStoryOrder: () => ({}), getPhotoDecisions: () => ({}),
             getPhotos: () => [
                 { id: "IMG_5733.jpg", selected: false },
                 { id: "IMG_5734.jpg", selected: false },
@@ -628,7 +646,7 @@ async function run() {
     await test("fails safely when referenced slot photos cannot be resolved in photo library", async () => {
         const controller = new AppController();
         controller.project = { metadata: { id: "p1" }, getProject: () => ({ metadata: { id: "p1" } }) };
-        controller.photoWorkspace = { getPhotoDecisions: () => ({}),
+        controller.photoWorkspace = { getPhotoStoryOrder: () => ({}), getPhotoDecisions: () => ({}),
             getPhotos: () => [
                 { id: "other-photo.jpg", selected: false }
             ]
@@ -650,7 +668,7 @@ async function run() {
 
     await test("uses a one-Sheet queue and detached browser selection in recovery", async () => {
         const controller = Object.create(AppController.prototype);
-        controller.photoWorkspace = { getPhotoDecisions: () => ({}), getPhotos: () => [{ id: "different", selected: true }] };
+        controller.photoWorkspace = { getPhotoStoryOrder: () => ({}), getPhotoDecisions: () => ({}), getPhotos: () => [{ id: "different", selected: true }] };
         controller.registryRecoveryVersion = () => "registry-version";
         controller.logOutputRecoverySummary = () => {};
         controller.persistRecoverySnapshot = async () => {};
@@ -996,6 +1014,56 @@ async function run() {
             exportResult: { status: "FAILED" }
         });
         assert.strictEqual(exportFailed, false, "template fails when enabled Export fails");
+    });
+
+    await test("A larger template takes back its own continuation photos as one undoable edit", () => {
+        const slots = (...ids) => ids.map(photoId => ({slotId: photoId, photoId}));
+        const source = {id: "Spread_1", templateId: "original", slots: slots("a", "b", "c", "d")};
+        const neighbor = {id: "Spread_2", templateId: "original", slots: slots("e", "f")};
+        const switchTemplate = (sheets, templateId, slotIds, isLegacyContinuation) => reflowTemplate({
+            sheets, index: 0, templateId, slotIds, isLegacyContinuation,
+            getSlots: continued => continued.slots.map(slot => slot.slotId),
+            makeContinuation: (_, carry, assign) => (
+                {id: "Continuation_1", label: "Continued", templateId: "original", slots: assign(carry, [4])}
+            )
+        });
+        const compact = inspectAlbum({schemaVersion: ALBUM_SCHEMA_VERSION,
+            sheets: switchTemplate([source, neighbor], "three", [1, 2, 3])}).album;
+        assert.strictEqual(compact.sheets[1].continuationOf, source.id);
+        assert.deepStrictEqual(compact.sheets.map(sheet => sheet.slots.map(slot => slot.photoId)),
+            [["a", "b", "c"], ["d"], ["e", "f"]]);
+
+        const grown = applyAlbumSheetHistoryMutation(createAlbumSheetHistory(compact), {
+            intent: AlbumSheetMutationIntent.SET_SHEETS,
+            sheets: switchTemplate(compact.sheets, "five", [1, 2, 3, 4, 5])
+        });
+        assert.ok(grown.accepted && grown.changed);
+        assert.deepStrictEqual(grown.history.present.sheets.map(sheet => sheet.slots.map(slot => slot.photoId)),
+            [["a", "b", "c", "d"], ["e", "f"]]);
+        assert.deepStrictEqual(undoAlbumSheetHistory(grown.history).history.present, compact);
+
+        const legacy = compact.sheets.map(sheet => {
+            const {continuationOf, ...legacySheet} = sheet;
+            return legacySheet;
+        });
+        assert.deepStrictEqual(switchTemplate(legacy, "four", [1, 2, 3, 4],
+            (_, next) => next.id === "Continuation_1").map(sheet => sheet.id), ["Spread_1", "Spread_2"]);
+        const removed = applyAlbumSheetMutation(compact, {intent: AlbumSheetMutationIntent.REMOVE, sheetId: source.id});
+        assert.strictEqual(removed.album.sheets[0].continuationOf, undefined);
+    });
+
+    await test("Continuation cards follow their source after saving or moving a spread", () => {
+        const first = {id: "first", templateId: "template"};
+        const second = {id: "second", templateId: "template"};
+        const next = {id: "next", templateId: "template", continuationOf: first.id};
+        const last = {id: "last", templateId: "template", continuationOf: first.id};
+        const album = inspectAlbum({schemaVersion: ALBUM_SCHEMA_VERSION, sheets: [next, first, second, last]}).album;
+        const ids = value => value.sheets.map(sheet => sheet.id);
+        assert.deepStrictEqual(ids(album), ["first", "next", "last", "second"]);
+
+        const moved = applyAlbumSheetMutation(album, {intent: AlbumSheetMutationIntent.MOVE,
+            sheetId: first.id, targetIndex: 3});
+        assert.deepStrictEqual(ids(moved.album), ["second", "first", "next", "last"]);
     });
 
     console.info(`ALB-080 Slice 1: PASS (${assertions} assertions)`);

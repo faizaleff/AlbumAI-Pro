@@ -2,10 +2,11 @@ import {storage} from "uxp";
 import renderer from "./SoftwareJpegRenderer";
 import encodeJpeg from "jpeg-js/lib/encoder";
 import {photoEventCaptureTime} from "./PhotoAutoEvents";
+import {WEDDING_EVENT_ORDER} from "./EventWorkspace";
 import {photoDecisionKey} from "./PhotoBrowserModel";
 
 const MODEL = "gemini-3.1-flash-lite", KEY = "albumai-gemini-key";
-const categories = ["Getting Ready","Ceremony","Couple Portraits","Individual Portraits","Family & Guests","Reception","Dance & Celebration","Details & Venue","Other"];
+const categories = [...WEDDING_EVENT_ORDER,"Getting Ready","Ceremony","Couple Portraits","Individual Portraits","Family & Guests","Reception","Dance & Celebration","Details & Venue","Other"];
 const fatal = message => Object.assign(new Error(message), {fatal:true});
 export function onlineRequestFailure(error, stage) {
     // Match locally, emit fixed text only: host errors may contain credentials.
@@ -95,7 +96,7 @@ export class GeminiPhotoEventProvider {
             if (ready.error) {previous=null;throw ready.error;}
             preview=ready.value;
             check(); attempted.add(photoKey);
-            const parts=[{text:"Classify the LAST image by visible photo category. If two images are supplied, compare their event context: same only when they plausibly show the same continuous occasion, different only for a supported new occasion, uncertain when not clear. Compare setting, attire, activity and event flow separately as same/different/unknown. A pose, crop, camera angle, close-up, background not visible, or moving from individual to couple portraits is not a new occasion. Clothing or activity changes alone are not proof of a new event; consider all visible cues together. Do not guess addresses or GPS locations. Different photo categories alone do not mean different events. Do not identify people, infer specific rituals or treat matching outfits as proof. Mark ambiguous content needsReview. First image alone: boundary uncertain. Return a brief reason and a short factual sceneDescription of the LAST image (visible setting/activity only, no names or guessed ritual)."}];
+            const parts=[{text:"Classify the LAST image by visible photo category. Use the specific wedding phase only when clear from visible evidence and surrounding sequence. If a bride or groom role, entry, or early versus closing portrait is ambiguous, use a broader category and mark needsReview. If two images are supplied, compare their event context: same only when they plausibly show the same continuous occasion, different only for a supported new occasion, uncertain when not clear. Compare setting, attire, activity and event flow separately as same/different/unknown. A pose, crop, camera angle, close-up, background not visible, or moving from individual to couple portraits is not a new occasion. Clothing or activity changes alone are not proof of a new event; consider all visible cues together. Do not guess addresses or GPS locations. Different photo categories alone do not mean different events. Do not identify people, infer specific rituals or treat matching outfits as proof. Mark ambiguous content needsReview. First image alone: boundary uncertain. Return a brief reason and a short factual sceneDescription of the LAST image (visible setting/activity only, no names or guessed ritual)."}];
             if (previous) parts.push({inlineData:previous.preview});
             parts.push({inlineData:preview});
             const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),90000);

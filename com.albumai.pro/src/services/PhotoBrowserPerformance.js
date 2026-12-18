@@ -117,6 +117,7 @@ class PhotoBrowserPerformance {
             projectPersistenceMs: null,
             firstThumbnailAt: null,
             firstTenAt: null,
+            savedThumbnailDisplay: null,
             allThumbnailsAt: null,
             total: 0,
             completed: 0,
@@ -370,6 +371,28 @@ class PhotoBrowserPerformance {
             this.session.cacheLookupMs += durationMs;
         }
 
+    }
+
+    recordSavedThumbnailDisplay(photoId, stage) {
+        const session = this.session;
+        if (!session || !photoId) return;
+        if (!session.savedThumbnailDisplay && stage === "sourceReady") {
+            session.savedThumbnailDisplay = { photoId, times: {} };
+        }
+        const sample = session.savedThumbnailDisplay;
+        if (!sample || sample.photoId !== photoId || sample.times[stage] != null) return;
+        sample.times[stage] = this.duration(session.pickerCompletedAt, now());
+        this.log("saved-thumbnail-display", { ...sample.times, stage });
+    }
+
+    recordSavedThumbnailLookup(started, hit, stages) {
+        if (!this.session) return;
+        this.log("saved-thumbnail", {
+            lookupStartedMs: this.duration(this.session.pickerCompletedAt, started),
+            lookupMs: this.duration(started, this.timestamp()),
+            hit,
+            ...stages
+        });
     }
 
     recordPersistence({
