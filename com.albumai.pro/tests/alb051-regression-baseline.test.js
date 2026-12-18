@@ -190,7 +190,8 @@ async function run() {
         assert(image.includes("Unavailable"));
         assert(card.includes("one.jpg"));
         assert(templatePanel.length > 0);
-        assert(album.includes("Create Project"));
+        assert(album.includes("Create project"));
+        assert(album.includes("Open existing project"));
         assert(progress.includes("Project Completed"));
     });
 

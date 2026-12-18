@@ -991,7 +991,7 @@ export async function runAlb081Tests() {
 
     {
         const html = ReactDOMServer.renderToStaticMarkup(<TemplateDocumentPanel simpleDesign={true} />);
-        check(html.includes("Templates &amp; text") && html.includes("Add Current PSD"), "Simple Design retains template setup");
+        check(html.includes("Templates &amp; text") && html.includes("Save PSD Copy"), "Simple Design retains template setup");
         check(html.includes("Advanced tools") && !html.includes("Build Execution Dry Run") && !html.includes("Overwrite Original"),
             "Legacy execution and overwrite controls start collapsed in simple Design");
     }
@@ -1056,7 +1056,7 @@ export async function runAlb081Tests() {
         const html = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace photos={photos} sheets={sheets}
             sheet={sheets[0]} template={template} templates={[template]}
             ImageComponent={({photo}) => <img alt={photo.name}/>} templateTools={<span>Template setup</span>}/>);
-        for (const label of ["Photos and templates", "Spread workspace", "Selected item settings", "Album spreads", "Spread editing tools", "Template setup", "Spread name"]) {
+        for (const label of ['aria-label="Photos"', "Spread workspace", "Selected item settings", "Album spreads", "Spread editing tools", "Template tools"]) {
             check(html.includes(label), "Three-pane workspace retains " + label);
         }
         check(html.includes("Generate the template preview") && html.includes("Edit photos"), "Workspace offers explicit preview generation without automatic rendering");
@@ -1069,7 +1069,7 @@ export async function runAlb081Tests() {
         const changed = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={photos} sheets={sheets}
             sheet={{...sheets[0], slots: []}} template={template} templates={[template]} ImageComponent={() => <span/>}/>);
         check(changed.includes('alt="Rendered spread preview"'), "Changed spread retains the last rendered composite while it is dirty");
-        check(changed.includes('aria-label="Refresh preview"'), "Dirty spread exposes one compact preview refresh action");
+        check(!changed.includes('aria-label="Refresh preview"'), "Dirty spread uses the automatic preview workflow");
         const changedResolution = PsdPreviews.resolve("qa", {...sheets[0], slots: []}, template, photos);
         check(changedResolution.image?.src === "data:image/jpeg;base64,EXACT" && changedResolution.dirty,
             "Preview store resolves the latest rendered image without claiming it is current");
@@ -1080,7 +1080,7 @@ export async function runAlb081Tests() {
         PsdPreviews.clear();
         // Newly created sheets omit slots until the first assignment.
         const emptySheet = {id: "empty", templateId: "t"};
-        const templateImage = {status: "ready", src: "data:image/jpeg;base64,TEMPLATE", aspect: 3,
+        const templateImage = {status: "ready", src: "data:image/jpeg;base64,TEMPLATE", template: true, aspect: 3,
             regions: [{id: 24, x: 0, y: 0, width: .5, height: 1}, {id: 81, x: .5, y: 0, width: .5, height: 1}]};
         PsdPreviews.set(PsdPreviews.key("qa", null, template), templateImage);
         const emptyPreview = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={photos}
@@ -1088,31 +1088,31 @@ export async function runAlb081Tests() {
         check(emptyPreview.includes('data-preview-slot="24"') && emptyPreview.includes('data-preview-slot="81"'),
             "An entirely empty spread exposes every template preview slot for direct drop and selection");
         const restoredTemplate = {...template, smartObjects: []};
+        PsdPreviews.set(PsdPreviews.key("qa", null, restoredTemplate), templateImage);
         const restoredEmpty = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={photos}
             sheets={[emptySheet]} sheet={emptySheet} template={restoredTemplate} templates={[restoredTemplate]}/>);
-        check(restoredEmpty.includes("0/2 photos"), "Restored empty spreads recover drop slot identities from captured PSD regions");
+        check(restoredEmpty.includes('data-preview-slot="24"') && restoredEmpty.includes('data-preview-slot="81"'), "Restored empty spreads recover drop slot identities from captured PSD regions");
         const firstPhoto = {...photos[0], width: 600, height: 900};
         const firstDrop = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={[firstPhoto]}
             sheets={[emptySheet]} sheet={emptySheet} template={template} templates={[template]} onDraftChange={() => {}}
             drafts={{empty: {base: emptySheet, preview: templateImage, slots: [{slotId: 81, photoId: "a"}]}}}/>);
-        check(firstDrop.includes('design-draft-photo') && firstDrop.includes('visibility:visible') && firstDrop.includes('data-preview-slot="24"'),
+        check(firstDrop.includes('design-draft-photo') && firstDrop.includes('data-pan-supported="true"') && firstDrop.includes('data-preview-slot="24"'),
             "First drop is visible as a draft over template pixels while other empty slots remain targets");
         const multi = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace projectId="qa" photos={photos}
             sheets={[emptySheet, {...emptySheet, id: "second"}]} sheet={emptySheet} template={template} templates={[template]}
             drafts={{empty: {base: emptySheet, slots: []}, second: {base: {...emptySheet, id: "second"}, slots: []}}}/>);
         check(!multi.includes("design-thumb-move") && multi.includes("Remove spread 1"), "Compact thumbnails replace arrows with remove controls");
-        check(multi.includes('aria-label="Apply options"') && multi.includes('aria-label="Reject options"'), "Pending drafts expose discoverable all-spread menus");
-        check(multi.includes("Apply changes — click for this spread; hold for all") && multi.includes("Reject changes — click for this spread; hold for all"), "Apply and Reject explain click and hold scopes");
+        check(multi.includes("Unsaved edits in 2 spread(s)."), "Pending drafts are visible in the shared Save workflow");
         check(!multi.includes('aria-label="Move"') && !multi.includes('aria-label="Change photo"') && !multi.includes('Zoom: click') && !multi.includes('Open in Photoshop'),
             "Mouse gestures replace tool modes and redundant Photoshop opening");
         check(multi.indexOf('aria-label="Spread editing tools"') > multi.indexOf('design-canvas-heading') &&
             multi.indexOf('aria-label="Spread editing tools"') < multi.indexOf('design-commit-actions') &&
             multi.indexOf('design-commit-actions') < multi.indexOf('design-preview-surface') && !multi.includes('Move toolbar'),
-            "Fixed tools sit left of Apply/Reject in the same heading without a move handle");
+            "Fixed tools and render controls stay in the spread heading");
         check(multi.includes('aria-label="Remove all spreads"'), "Remove all is available separately from each thumbnail delete control");
         check(!/disabled=""[^>]*aria-label="Select spread/.test(multi), "Drafts do not disable spread navigation");
-        check(!/design-spread-add[^>]*disabled/.test(multi), "Drafts do not disable adding the next spread");
-        check((multi.match(/aria-label="Refresh preview"/g) || []).length === 2, "All pending spread thumbnails expose their own refresh action");
+        check(!/design-spread-add[^>]*\sdisabled=""/.test(multi), "Drafts do not disable adding the next spread");
+        check(!multi.includes('aria-label="Refresh preview"'), "Pending spreads use automatic previews");
         PsdPreviews.clear();
         check(!html.includes("Render Spread") && !html.includes("storyboard-card-actions"), "Workspace removes repeated per-card action rows");
         const empty = ReactDOMServer.renderToStaticMarkup(<DesignWorkspace/>);

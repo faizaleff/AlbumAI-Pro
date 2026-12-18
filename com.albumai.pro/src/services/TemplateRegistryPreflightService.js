@@ -64,6 +64,10 @@ export default class TemplateRegistryPreflightService {
 
             if (typeof name !== "string" || !PSD_EXTENSION.test(name)) return;
 
+            if (entry.accessError) {
+                inaccessibleNames.add(entry.relativeReference || name);
+                return;
+            }
             let isFile;
             try {
                 isFile = entry?.isFile;

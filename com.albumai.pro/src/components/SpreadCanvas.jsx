@@ -780,7 +780,8 @@ function InteractiveSpreadPreview({preview, previewKey, layoutScope, view=FIT_VI
             const moving = String(gesture?.id) === String(region.id);
             const frame = region.supported === false ? null : draftPhotoFrame(slot, photo, region, preview.aspect, moving ? gesture : {});
             const committedRegion = committedById.get(String(region.id)) || region;
-            const screenEdge = fittedWidth * view.zoom * (window.devicePixelRatio || 1) *
+            const pixelRatio = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+            const screenEdge = fittedWidth * view.zoom * pixelRatio *
                 Math.max(committedRegion.width, committedRegion.height / preview.aspect);
             const photoProfile = !readOnly && screenEdge * (slot?.position?.zoom || 1) > 512 ? "preview" : "thumbnail";
             const changed = !!preview.lightweight || layoutChanged || moving || region.frameChanged || JSON.stringify(slot) !== JSON.stringify(initial);

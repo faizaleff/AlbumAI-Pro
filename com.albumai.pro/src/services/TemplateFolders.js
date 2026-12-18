@@ -20,18 +20,23 @@ export async function ensureTemplateCategoryFolders(root) {
     return folders;
 }
 
-export async function listTemplateFiles(root) {
+export async function listTemplateFiles(root, onAccessError) {
     const entries = await root.getEntries();
-    const records = entries.filter(entry => entry.isFile && /\.psd$/i.test(entry.name))
-        .map(file => ({ file, reference: file.name }));
+    const records = [];
+    const addFile = (file, reference) => {
+        if (!/\.psd$/i.test(reference)) return;
+        try {
+            if (file.isFile) records.push({file, reference});
+        } catch (error) {
+            if (!onAccessError) throw error;
+            onAccessError(reference, error);
+        }
+    };
+    for (const file of entries) addFile(file, file.name);
     for (const folderName of Object.values(TEMPLATE_FOLDERS)) {
         const folder = entries.find(entry => entry.name === folderName && entry.isFolder);
         if (!folder) continue;
-        for (const file of await folder.getEntries()) {
-            if (file.isFile && /\.psd$/i.test(file.name)) records.push({
-                file, reference: `${folderName}/${file.name}`
-            });
-        }
+        for (const file of await folder.getEntries()) addFile(file, `${folderName}/${file.name}`);
     }
     return records;
 }

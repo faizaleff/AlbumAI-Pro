@@ -227,8 +227,8 @@ export default class TemplateDocumentReader {
 
     }
 
-    async listTemplateRecords() {
-        const local = await listTemplateFiles(this.getTemplatesFolder());
+    async listTemplateRecords(onAccessError) {
+        const local = await listTemplateFiles(this.getTemplatesFolder(), onAccessError);
         const set = this.projectEngine.getProject()?.metadata?.albumSettings?.templateSet;
         if (!set?.token) return local;
         let folder;
@@ -237,7 +237,7 @@ export default class TemplateDocumentReader {
         } catch {
             throw new Error(`Cannot open the linked template set “${set.name}”. Reconnect its drive or restore access to the folder.`);
         }
-        const shared = await listTemplateFiles(folder);
+        const shared = await listTemplateFiles(folder, onAccessError);
         const localReferences = new Set(local.map(item => item.reference));
         return [...local, ...shared.filter(item => !localReferences.has(item.reference))];
     }

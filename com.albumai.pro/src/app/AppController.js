@@ -2323,9 +2323,14 @@ export class AppController {
         this.registryMutationInProgress = true;
         const rollback = this.captureTemplateRegistryTransaction();
         const discoveryErrors = [];
+        const reportDiscoveryError = (reference, error) => {
+            discoveryErrors.push(reference);
+            Logger.warn(`Template scan failed: ${reference}: ${error?.message}`);
+        };
         try {
             await ensureTemplateCategoryFolders(this.templateDocumentReader.getTemplatesFolder());
-            const records = (await this.templateDocumentReader.listTemplateRecords()).map(item => ({
+            const templateRecords = await this.templateDocumentReader.listTemplateRecords(reportDiscoveryError);
+            const records = templateRecords.map(item => ({
                 ...item, name: item.file.name, nativePath: item.file.nativePath
             }));
             const alreadyLinked = new Set();
@@ -2348,11 +2353,10 @@ export class AppController {
                 if (alreadyLinked.has(reference)) continue;
                 try {
                     const analysis = await this.templateDocumentReader.previewRegisteredTemplate(
-                        { fileName: file.name, fileReference: reference }, { capturePreview: false });
+                        { fileName: file.name, fileReference: reference }, { capturePreview: false, templateRecords });
                     this.projectTemplateRegistry.add(file, undefined, { smartObjects: analysis.smartObjects, fileReference: reference });
                 } catch (error) {
-                    discoveryErrors.push(reference);
-                    Logger.warn(`Template scan failed: ${reference}: ${error?.message}`);
+                    reportDiscoveryError(reference, error);
                 }
             }
             const result = await this.validateAndPersistTemplateRegistry({
@@ -2476,9 +2480,13 @@ export class AppController {
             if (!folder || typeof folder.getEntries !== "function") {
                 workspaceAccessError = true;
             } else {
-                workspaceTemplates = (await this.templateDocumentReader.listTemplateRecords()).map(({ file, reference }) => ({
-                    name: file.name, nativePath: file.nativePath, isFile: file.isFile, relativeReference: reference
-                }));
+                const unreadable = [];
+                const records = await this.templateDocumentReader.listTemplateRecords(reference => {
+                    unreadable.push({name: reference.split("/").at(-1), relativeReference: reference, accessError: true});
+                });
+                workspaceTemplates = records.map(({file, reference}) => ({
+                    name: file.name, nativePath: file.nativePath, isFile: true, relativeReference: reference
+                })).concat(unreadable);
             }
         } catch (_error) {
             workspaceAccessError = true;

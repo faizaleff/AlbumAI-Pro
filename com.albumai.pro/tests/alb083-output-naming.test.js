@@ -435,8 +435,8 @@ export async function runAlb083Tests() {
             templateId: "t-22",
             label: `Spread ${i + 1}`,
             slots: [
-                { slotId: 1, photoId: `p${i * 2 + 1}` },
-                { slotId: 2, photoId: `p${i * 2 + 2}` }
+                { slotId: 2, photoId: `p${i * 2 + 1}` },
+                { slotId: 4, photoId: `p${i * 2 + 2}` }
             ]
         }));
         const project = {
@@ -461,12 +461,16 @@ export async function runAlb083Tests() {
             getAll: () => registry,
             count: () => registry.length
         };
-        controller.photoWorkspace = { getPhotoDecisions: () => ({}), getPhotos: () => photos };
+        controller.photoWorkspace = {
+            getPhotoDecisions: () => ({}),
+            getPhotos: () => photos,
+            getPhotoStoryOrder: () => []
+        };
         controller.selectedPhotoIds = () => [];
         controller.isAlbumSheetMutationLocked = () => false;
-        controller.revalidateProjectTemplates = async () => ({
+        controller.validateAndPersistTemplateRegistry = async ({reason}) => ({
             persisted: true,
-            reason: "ALBUM_SHEET_RENDER_PREFLIGHT",
+            reason,
             blocking: 0
         });
         return { controller, registry, sheets, project };
@@ -513,7 +517,7 @@ export async function runAlb083Tests() {
             documentManager: {active: source, open: async entry => {assert.strictEqual(entry, tempCopy); return previewDoc;},
                 close: async (doc, options) => {assert.strictEqual(doc, previewDoc); assert.strictEqual(options.save, false); calls.push("close-copy");},
                 byId: () => source, activate: async doc => {assert.strictEqual(doc, source); calls.push("restore-active");}}});
-        reader.listTemplates = async () => [file];
+        reader.listTemplateRecords = async () => [{file, reference: file.name}];
         reader.ownedDocument = source;
         try {
             await reader.previewRegisteredTemplate({fileName: "02.psd"});
@@ -607,7 +611,7 @@ export async function runAlb083Tests() {
     {
         const { controller, project } = makeMockController({ exportEnabled: false });
         // Make Spread 16 incomplete (1 of 2 slots assigned)
-        project.metadata.album.sheets[15].slots = [{ slotId: 1, photoId: "p31" }];
+        project.metadata.album.sheets[15].slots = [{ slotId: 2, photoId: "p31" }];
 
         let projectExecuted = false;
         controller.executeProject = async () => {
@@ -866,9 +870,12 @@ export async function runAlb083Tests() {
         controller.captureTemplateRegistryTransaction = () => ({registry: registered.slice()});
         controller.restoreTemplateRegistryTransaction = () => {};
         controller.projectTemplateRegistry = {getAll: () => registered,
+            restore: entries => registered.splice(0, registered.length, ...entries),
             add: (file, state, options) => registered.push({fileName: file.name, ...options})};
         controller.templateDocumentReader = {
-            listTemplates: async () => ["existing.psd", "new.psd", "broken.psd"].map(name => ({name})),
+            getTemplatesFolder: () => makeMockFolder(),
+            listTemplateRecords: async () => ["existing.psd", "new.psd", "broken.psd"]
+                .map(name => ({file: {name}, reference: name})),
             previewRegisteredTemplate: async descriptor => {
                 scans++;
                 if (descriptor.fileName === "broken.psd") throw new Error("Unreadable PSD");

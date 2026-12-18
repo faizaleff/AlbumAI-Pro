@@ -52,7 +52,20 @@ function fixture({ descriptors = [], entries = [], recovery = null, failSave = f
     const controller = new AppController();
     const templates = {
         entries,
-        async getEntries() { return this.entries; }
+        async getEntries() { return this.entries; },
+        async createFolder(name) {
+            const folder = {
+                name, isFolder: true, entries: [],
+                async getEntries() { return this.entries; },
+                async createFile(fileName) {
+                    const file = entry(fileName);
+                    this.entries.push(file);
+                    return file;
+                }
+            };
+            this.entries.push(folder);
+            return folder;
+        }
     };
     const folder = { name: "Project" };
     const workspace = { root: folder, templates };
@@ -259,6 +272,7 @@ async function run() {
         equal(result.missing, 1, "missing");
         equal(result.ambiguous, 1, "ambiguous");
         equal(result.accessError, 1, "access error");
+        equal(result.discoveryErrors.join(","), "Blocked.psd", "discovery reports the inaccessible entry");
         equal(result.blocking, 3, "blocking");
         equal(result.persisted, false, "persisted");
         equal(setup.saves.length, 1, "only project-open change saved");
@@ -269,7 +283,17 @@ async function run() {
         const setup = fixture({ descriptors: [], entries: [] });
         await setup.controller.openProject();
         setup.templates.entries = [entry("Added.psd")];
-        const added = await setup.controller.addCurrentPsdToProject(entry("Added.psd"));
+        setup.controller.templateDocumentReader.previewRegisteredTemplate = async (template, options) => {
+            equal(template.fileReference, "Main Spreads/Added.psd", "registered category path");
+            equal(options.capturePreview, false, "registration only reads slot metadata");
+            return {smartObjects: []};
+        };
+        const added = await setup.controller.addCurrentPsdToProject(entry("Added.psd", {
+            async copyTo(folder) {
+                folder.entries.push(this);
+                return this;
+            }
+        }));
         equal(setup.saves.length, 1, "registration save count");
         equal(
             setup.controller.getRegisteredProjectTemplates()[0].validationState,
@@ -358,13 +382,16 @@ async function run() {
     await test("addCurrentPsdToProject falls back to active Photoshop document", async () => {
         const setup = fixture({ descriptors: [], entries: [] });
         await setup.controller.openProject();
-        setup.templates.entries = [entry("22.psd")];
-        // Simulate active document in Photoshop
-        setup.controller.replacementStepExecutor.documentManager.activeDocumentId = 22;
-        Object.defineProperty(setup.controller.replacementStepExecutor.documentManager, "active", {
-            get() { return { id: 22, title: "22.psd", name: "22.psd" }; },
-            configurable: true
-        });
+        const active = {id: 22, title: "22.psd", name: "22.psd"};
+        setup.controller.replacementStepExecutor.documentManager = {
+            active,
+            byId: id => id === active.id ? active : null,
+            async save(document, file) {
+                equal(document.id, active.id, "active document to copy");
+                equal(file.name, active.name, "destination filename");
+            }
+        };
+        setup.controller.templateDocumentReader.previewRegisteredTemplate = async () => ({smartObjects: []});
 
         const activeDoc = setup.controller.getActivePhotoshopDocument();
         equal(activeDoc?.name, "22.psd", "active photoshop document name");
